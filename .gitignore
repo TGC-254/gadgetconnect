@@ -1,0 +1,10 @@
+.env.local
+.env
+.claude/
+sync_state.db
+failed_records.log
+sync.log
+bin/
+dist/
+*.log
+testconn

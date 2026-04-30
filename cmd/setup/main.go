@@ -96,7 +96,10 @@ func main() {
 		{Title: "Name", Slug: "name", Type: "text", Required: true},
 		{Title: "Email", Slug: "email", Type: "text"},
 		{Title: "Phone", Slug: "phone", Type: "text"},
+		{Title: "WhatsApp Number", Slug: "whatsapp_number", Type: "text"},
+		{Title: "WhatsApp Opt-in", Slug: "whatsapp_opt_in", Type: "select"},
 		{Title: "Last Purchase Date", Slug: "last_purchase_date", Type: "date"},
+		{Title: "Last WhatsApp Interaction Date", Slug: "last_whatsapp_interaction_date", Type: "date"},
 		{Title: "Days Since Last Purchase", Slug: "days_since_last_purchase", Type: "number"},
 		{Title: "Purchase Count", Slug: "purchase_count", Type: "number"},
 		{Title: "Total Spent", Slug: "total_spent", Type: "currency", Config: map[string]interface{}{
@@ -112,7 +115,11 @@ func main() {
 			},
 		}},
 		{Title: "Customer Status", Slug: "customer_status", Type: "select"},
+		{Title: "Product Interest", Slug: "product_interest", Type: "text"},
 		{Title: "Last Product Bought", Slug: "last_product_bought", Type: "text"},
+		{Title: "Next Best Offer", Slug: "next_best_offer", Type: "text"},
+		{Title: "Campaign Stage", Slug: "campaign_stage", Type: "select"},
+		{Title: "Do Not Contact", Slug: "do_not_contact", Type: "select"},
 		{Title: "Last Product Zoho ID", Slug: "last_product_zoho_id", Type: "text"},
 		{Title: "Last Product", Slug: "last_product", Type: "record-reference", Config: map[string]interface{}{
 			"record_reference": map[string]interface{}{
@@ -124,6 +131,16 @@ func main() {
 	}
 	for _, a := range customerAttrs {
 		createAttribute("objects", "customers", a)
+	}
+	for _, option := range []string{"Active", "Warm", "At Risk", "Risky", "Lapsed"} {
+		createSelectOption("customers", "customer_status", option)
+	}
+	for _, option := range []string{"Yes", "No"} {
+		createSelectOption("customers", "whatsapp_opt_in", option)
+		createSelectOption("customers", "do_not_contact", option)
+	}
+	for _, option := range []string{"Not Started", "Queued", "Sent", "Replied", "Converted", "Paused"} {
+		createSelectOption("customers", "campaign_stage", option)
 	}
 
 	// 4. Create lists for workflow triggers.

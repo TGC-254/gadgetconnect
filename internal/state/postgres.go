@@ -1,0 +1,423 @@
+package state
+
+import (
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/lib/pq"
+)
+
+// PostgresStore implements StateStore backed by Postgres. Neon works with this
+// through a normal DATABASE_URL connection string.
+type PostgresStore struct {
+	db *sql.DB
+}
+
+func NewPostgresStore(databaseURL string) (*PostgresStore, error) {
+	db, err := sql.Open("postgres", databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(5)
+	db.SetMaxIdleConns(2)
+	db.SetConnMaxLifetime(30 * time.Minute)
+
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := migratePostgres(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &PostgresStore{db: db}, nil
+}
+
+func migratePostgres(db *sql.DB) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS sync_state (
+			key   TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS product_stock (
+			product_id TEXT PRIMARY KEY,
+			quantity   INTEGER NOT NULL,
+			updated_at TIMESTAMPTZ DEFAULT now()
+		)`,
+		`CREATE TABLE IF NOT EXISTS record_hashes (
+			record_id TEXT PRIMARY KEY,
+			hash      TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS customer_status (
+			customer_id TEXT PRIMARY KEY,
+			status      TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS oauth_tokens (
+			id            INTEGER PRIMARY KEY CHECK (id = 1),
+			access_token  TEXT NOT NULL,
+			refresh_token TEXT NOT NULL,
+			updated_at    TIMESTAMPTZ DEFAULT now()
+		)`,
+		`CREATE TABLE IF NOT EXISTS sync_runs (
+			id           BIGSERIAL PRIMARY KEY,
+			triggered_by TEXT NOT NULL,
+			status       TEXT NOT NULL,
+			started_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+			finished_at  TIMESTAMPTZ,
+			error        TEXT
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS sync_runs_one_running_idx
+			ON sync_runs (status)
+			WHERE status = 'running'`,
+		`CREATE TABLE IF NOT EXISTS sync_summaries (
+			run_id             BIGINT PRIMARY KEY,
+			customers_total    INTEGER NOT NULL DEFAULT 0,
+			customers_upserted INTEGER NOT NULL DEFAULT 0,
+			customers_unchanged INTEGER NOT NULL DEFAULT 0,
+			customer_errors    INTEGER NOT NULL DEFAULT 0,
+			products_total     INTEGER NOT NULL DEFAULT 0,
+			products_upserted  INTEGER NOT NULL DEFAULT 0,
+			products_unchanged INTEGER NOT NULL DEFAULT 0,
+			product_errors     INTEGER NOT NULL DEFAULT 0,
+			stock_events       INTEGER NOT NULL DEFAULT 0,
+			contacts_fetched   INTEGER NOT NULL DEFAULT 0,
+			orders_fetched     INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE TABLE IF NOT EXISTS whatsapp_messages (
+			id            BIGSERIAL PRIMARY KEY,
+			phone         TEXT NOT NULL,
+			template_name TEXT NOT NULL,
+			status        TEXT NOT NULL,
+			message_id    TEXT,
+			sent_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *PostgresStore) GetLastSyncTime() (time.Time, error) {
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM sync_state WHERE key = 'last_sync_time'`).Scan(&val)
+	if err == sql.ErrNoRows {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Parse(time.RFC3339, val)
+}
+
+func (s *PostgresStore) SetLastSyncTime(t time.Time) error {
+	_, err := s.db.Exec(
+		`INSERT INTO sync_state (key, value) VALUES ('last_sync_time', $1)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		t.Format(time.RFC3339),
+	)
+	return err
+}
+
+func (s *PostgresStore) GetProductStock(productID string) (int, error) {
+	var qty int
+	err := s.db.QueryRow(`SELECT quantity FROM product_stock WHERE product_id = $1`, productID).Scan(&qty)
+	if err == sql.ErrNoRows {
+		return -1, nil
+	}
+	return qty, err
+}
+
+func (s *PostgresStore) SetProductStock(productID string, qty int) error {
+	_, err := s.db.Exec(
+		`INSERT INTO product_stock (product_id, quantity) VALUES ($1, $2)
+		 ON CONFLICT(product_id) DO UPDATE SET quantity = excluded.quantity, updated_at = now()`,
+		productID,
+		qty,
+	)
+	return err
+}
+
+func (s *PostgresStore) GetOAuthTokens() (string, string, error) {
+	var access, refresh string
+	err := s.db.QueryRow(`SELECT access_token, refresh_token FROM oauth_tokens WHERE id = 1`).Scan(&access, &refresh)
+	if err == sql.ErrNoRows {
+		return "", "", nil
+	}
+	return access, refresh, err
+}
+
+func (s *PostgresStore) SetOAuthTokens(accessToken, refreshToken string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO oauth_tokens (id, access_token, refresh_token) VALUES (1, $1, $2)
+		 ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token,
+		                               refresh_token = excluded.refresh_token,
+		                               updated_at = now()`,
+		accessToken,
+		refreshToken,
+	)
+	return err
+}
+
+func (s *PostgresStore) GetRecordHash(recordID string) (string, error) {
+	var hash string
+	err := s.db.QueryRow(`SELECT hash FROM record_hashes WHERE record_id = $1`, recordID).Scan(&hash)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return hash, err
+}
+
+func (s *PostgresStore) SetRecordHash(recordID string, hash string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO record_hashes (record_id, hash) VALUES ($1, $2)
+		 ON CONFLICT(record_id) DO UPDATE SET hash = excluded.hash`,
+		recordID,
+		hash,
+	)
+	return err
+}
+
+func (s *PostgresStore) GetCustomerStatus(customerID string) (string, error) {
+	var status string
+	err := s.db.QueryRow(`SELECT status FROM customer_status WHERE customer_id = $1`, customerID).Scan(&status)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return status, err
+}
+
+func (s *PostgresStore) SetCustomerStatus(customerID string, status string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO customer_status (customer_id, status) VALUES ($1, $2)
+		 ON CONFLICT(customer_id) DO UPDATE SET status = excluded.status`,
+		customerID,
+		status,
+	)
+	return err
+}
+
+func (s *PostgresStore) GetSyncRunStatus() (SyncRunStatus, error) {
+	var status SyncRunStatus
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*),
+		        COUNT(*) FILTER (WHERE status = 'succeeded'),
+		        COUNT(*) FILTER (WHERE status = 'failed')
+		   FROM sync_runs`,
+	).Scan(&status.RunsStarted, &status.RunsSucceeded, &status.RunsFailed); err != nil {
+		return status, err
+	}
+
+	var runStatus string
+	var finishedAt sql.NullTime
+	var errText sql.NullString
+	err := s.db.QueryRow(
+		`SELECT id,
+		        triggered_by,
+		        status,
+		        started_at,
+		        finished_at,
+		        error
+		   FROM sync_runs
+		  ORDER BY id DESC
+		  LIMIT 1`,
+	).Scan(&status.LastRunID, &status.LastTriggeredBy, &runStatus, &status.LastStartedAt, &finishedAt, &errText)
+	if err == sql.ErrNoRows {
+		return status, nil
+	}
+	if err != nil {
+		return status, err
+	}
+	status.Running = runStatus == "running"
+	if errText.Valid {
+		status.LastError = errText.String
+	}
+	if finishedAt.Valid {
+		status.LastFinishedAt = finishedAt.Time
+		status.LastDuration = status.LastFinishedAt.Sub(status.LastStartedAt).String()
+	}
+	return status, nil
+}
+
+func (s *PostgresStore) StartSyncRun(triggeredBy string) (int64, error) {
+	now := time.Now().UTC()
+	if _, err := s.db.Exec(
+		`UPDATE sync_runs
+		    SET status = 'failed',
+		        finished_at = $1,
+		        error = 'sync interrupted before completion'
+		  WHERE status = 'running'
+		    AND started_at < $2`,
+		now,
+		now.Add(-staleSyncRunAfter),
+	); err != nil {
+		return 0, err
+	}
+
+	var runID int64
+	err := s.db.QueryRow(
+		`INSERT INTO sync_runs (triggered_by, status, started_at)
+		 VALUES ($1, 'running', $2)
+		 RETURNING id`,
+		triggeredBy,
+		now,
+	).Scan(&runID)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return 0, ErrSyncAlreadyRunning
+		}
+		return 0, err
+	}
+	return runID, nil
+}
+
+func (s *PostgresStore) FinishSyncRun(runID int64, errText string) error {
+	status := "succeeded"
+	if errText != "" {
+		status = "failed"
+	}
+	_, err := s.db.Exec(
+		`UPDATE sync_runs
+		    SET status = $1, finished_at = $2, error = $3
+		  WHERE id = $4`,
+		status,
+		time.Now().UTC(),
+		nullString(errText),
+		runID,
+	)
+	return err
+}
+
+func (s *PostgresStore) SaveSyncSummary(runID int64, summary SyncSummaryData) error {
+	_, err := s.db.Exec(
+		`INSERT INTO sync_summaries (run_id, customers_total, customers_upserted, customers_unchanged, customer_errors, products_total, products_upserted, products_unchanged, product_errors, stock_events, contacts_fetched, orders_fetched)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		 ON CONFLICT(run_id) DO UPDATE SET
+			customers_total=excluded.customers_total, customers_upserted=excluded.customers_upserted,
+			customers_unchanged=excluded.customers_unchanged, customer_errors=excluded.customer_errors,
+			products_total=excluded.products_total, products_upserted=excluded.products_upserted,
+			products_unchanged=excluded.products_unchanged, product_errors=excluded.product_errors,
+			stock_events=excluded.stock_events, contacts_fetched=excluded.contacts_fetched,
+			orders_fetched=excluded.orders_fetched`,
+		runID, summary.CustomersTotal, summary.CustomersUpserted, summary.CustomersUnchanged, summary.CustomerErrors,
+		summary.ProductsTotal, summary.ProductsUpserted, summary.ProductsUnchanged, summary.ProductErrors,
+		summary.StockEvents, summary.ContactsFetched, summary.OrdersFetched,
+	)
+	return err
+}
+
+func (s *PostgresStore) GetLatestSyncSummary() (*SyncSummaryData, error) {
+	var d SyncSummaryData
+	err := s.db.QueryRow(
+		`SELECT run_id, customers_total, customers_upserted, customers_unchanged, customer_errors,
+		        products_total, products_upserted, products_unchanged, product_errors,
+		        stock_events, contacts_fetched, orders_fetched
+		   FROM sync_summaries ORDER BY run_id DESC LIMIT 1`,
+	).Scan(&d.RunID, &d.CustomersTotal, &d.CustomersUpserted, &d.CustomersUnchanged, &d.CustomerErrors,
+		&d.ProductsTotal, &d.ProductsUpserted, &d.ProductsUnchanged, &d.ProductErrors,
+		&d.StockEvents, &d.ContactsFetched, &d.OrdersFetched)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+func (s *PostgresStore) GetRecentSyncRuns(limit int) ([]SyncRunRecord, error) {
+	rows, err := s.db.Query(
+		`SELECT id, triggered_by, status, started_at, finished_at, error
+		   FROM sync_runs ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runs []SyncRunRecord
+	for rows.Next() {
+		var r SyncRunRecord
+		var finishedAt sql.NullTime
+		var errText sql.NullString
+		if err := rows.Scan(&r.ID, &r.TriggeredBy, &r.Status, &r.StartedAt, &finishedAt, &errText); err != nil {
+			return nil, err
+		}
+		if finishedAt.Valid {
+			r.FinishedAt = finishedAt.Time
+		}
+		if errText.Valid {
+			r.Error = errText.String
+		}
+		runs = append(runs, r)
+	}
+	return runs, rows.Err()
+}
+
+func (s *PostgresStore) RecordWhatsAppMessage(phone, templateName, status, messageID string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO whatsapp_messages (phone, template_name, status, message_id) VALUES ($1, $2, $3, $4)`,
+		phone, templateName, status, messageID,
+	)
+	return err
+}
+
+func (s *PostgresStore) GetWhatsAppStats() (WhatsAppStats, error) {
+	var stats WhatsAppStats
+	err := s.db.QueryRow(
+		`SELECT
+			COUNT(*) FILTER (WHERE status = 'sent'),
+			COUNT(*) FILTER (WHERE status = 'skipped'),
+			COUNT(*) FILTER (WHERE status = 'failed'),
+			COUNT(DISTINCT phone) FILTER (WHERE status = 'sent')
+		 FROM whatsapp_messages`,
+	).Scan(&stats.TotalSent, &stats.TotalSkipped, &stats.TotalFailed, &stats.UniquePhones)
+	return stats, err
+}
+
+func (s *PostgresStore) GetRecentWhatsAppMessages(limit int) ([]WhatsAppMessage, error) {
+	rows, err := s.db.Query(
+		`SELECT id, phone, template_name, status, COALESCE(message_id, ''), sent_at
+		   FROM whatsapp_messages ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var msgs []WhatsAppMessage
+	for rows.Next() {
+		var m WhatsAppMessage
+		if err := rows.Scan(&m.ID, &m.Phone, &m.TemplateName, &m.Status, &m.MessageID, &m.SentAt); err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, m)
+	}
+	return msgs, rows.Err()
+}
+
+func (s *PostgresStore) GetCustomerStatusCounts() (map[string]int, error) {
+	rows, err := s.db.Query(`SELECT status, COUNT(*) FROM customer_status GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int)
+	for rows.Next() {
+		var status string
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		counts[status] = count
+	}
+	return counts, rows.Err()
+}
+
+func (s *PostgresStore) Close() error {
+	return s.db.Close()
+}
+
+func isUniqueViolation(err error) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && string(pqErr.Code) == "23505"
+}

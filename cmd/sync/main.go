@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	gosync "sync"
 	"syscall"
 	"time"
 
@@ -19,7 +20,7 @@ func main() {
 
 	cfg := loadConfig()
 
-	store, err := state.NewSQLiteStore(cfg.stateDBPath)
+	store, err := state.NewStore(cfg.databaseURL, cfg.stateDBPath)
 	if err != nil {
 		log.Fatalf("Failed to open state store: %v", err)
 	}
@@ -43,10 +44,61 @@ func main() {
 
 	runner := sync.NewRunner(zohoClient, attioClient, store, cfg.lowStockThreshold, cfg.forceFullSync)
 
-	// Run once immediately.
-	if err := runner.Run(); err != nil {
-		log.Printf("Initial sync error: %v", err)
+	// Track active run ID so we can mark it failed on shutdown.
+	var activeRunMu gosync.Mutex
+	var activeRunID int64
+
+	doSync := func() {
+		runID, err := store.StartSyncRun("scheduler")
+		if err != nil {
+			if err == state.ErrSyncAlreadyRunning {
+				log.Println("Sync skipped: another sync is already running")
+				return
+			}
+			log.Printf("Failed to start sync run: %v", err)
+			return
+		}
+
+		activeRunMu.Lock()
+		activeRunID = runID
+		activeRunMu.Unlock()
+
+		summary, runErr := runner.Run()
+		errText := ""
+		if runErr != nil {
+			errText = runErr.Error()
+			log.Printf("Sync run %d failed: %v", runID, runErr)
+		}
+		if finishErr := store.FinishSyncRun(runID, errText); finishErr != nil {
+			log.Printf("Failed to finish sync run %d: %v", runID, finishErr)
+		}
+		if summary != nil {
+			sd := state.SyncSummaryData{
+				RunID:              runID,
+				CustomersTotal:     summary.CustomersTotal,
+				CustomersUpserted:  summary.CustomersUpserted,
+				CustomersUnchanged: summary.CustomersUnchanged,
+				CustomerErrors:     summary.CustomerErrors,
+				ProductsTotal:      summary.ProductsTotal,
+				ProductsUpserted:   summary.ProductsUpserted,
+				ProductsUnchanged:  summary.ProductsUnchanged,
+				ProductErrors:      summary.ProductErrors,
+				StockEvents:        summary.StockEvents,
+				ContactsFetched:    summary.ContactsFetched,
+				OrdersFetched:      summary.OrdersFetched,
+			}
+			if saveErr := store.SaveSyncSummary(runID, sd); saveErr != nil {
+				log.Printf("Failed to save sync summary %d: %v", runID, saveErr)
+			}
+		}
+
+		activeRunMu.Lock()
+		activeRunID = 0
+		activeRunMu.Unlock()
 	}
+
+	// Run once immediately.
+	doSync()
 	if cfg.runOnce {
 		log.Println("RUN_ONCE enabled; exiting after initial sync.")
 		return
@@ -65,11 +117,16 @@ func main() {
 	for {
 		select {
 		case <-ticker.C:
-			if err := runner.Run(); err != nil {
-				log.Printf("Sync error: %v", err)
-			}
+			doSync()
 		case sig := <-quit:
 			log.Printf("Received %v, shutting down...", sig)
+			activeRunMu.Lock()
+			rid := activeRunID
+			activeRunMu.Unlock()
+			if rid != 0 {
+				log.Printf("Marking interrupted sync run %d as failed", rid)
+				_ = store.FinishSyncRun(rid, "sync interrupted by shutdown signal")
+			}
 			return
 		}
 	}
@@ -85,6 +142,7 @@ type config struct {
 	forceFullSync     bool
 	runOnce           bool
 	syncIntervalMin   int
+	databaseURL       string
 	stateDBPath       string
 }
 
@@ -99,6 +157,7 @@ func loadConfig() config {
 		forceFullSync:     envBool("FORCE_FULL_SYNC", false),
 		runOnce:           envBool("RUN_ONCE", false),
 		syncIntervalMin:   envInt("SYNC_INTERVAL_MINUTES", 180),
+		databaseURL:       os.Getenv("DATABASE_URL"),
 		stateDBPath:       envDefault("STATE_DB_PATH", "./sync_state.db"),
 	}
 	return cfg

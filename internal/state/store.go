@@ -2,10 +2,73 @@ package state
 
 import (
 	"database/sql"
+	"errors"
+	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
+
+var ErrSyncAlreadyRunning = errors.New("sync already running")
+
+const staleSyncRunAfter = 4 * time.Hour
+
+type SyncRunStatus struct {
+	Running         bool      `json:"running"`
+	LastRunID       int64     `json:"last_run_id,omitempty"`
+	LastStartedAt   time.Time `json:"last_started_at,omitempty"`
+	LastFinishedAt  time.Time `json:"last_finished_at,omitempty"`
+	LastDuration    string    `json:"last_duration,omitempty"`
+	LastError       string    `json:"last_error,omitempty"`
+	LastTriggeredBy string    `json:"last_triggered_by,omitempty"`
+	RunsStarted     int       `json:"runs_started"`
+	RunsSucceeded   int       `json:"runs_succeeded"`
+	RunsFailed      int       `json:"runs_failed"`
+}
+
+// SyncSummaryData holds the results of a sync run for dashboard display.
+type SyncSummaryData struct {
+	RunID              int64  `json:"run_id"`
+	CustomersTotal     int    `json:"customers_total"`
+	CustomersUpserted  int    `json:"customers_upserted"`
+	CustomersUnchanged int    `json:"customers_unchanged"`
+	CustomerErrors     int    `json:"customer_errors"`
+	ProductsTotal      int    `json:"products_total"`
+	ProductsUpserted   int    `json:"products_upserted"`
+	ProductsUnchanged  int    `json:"products_unchanged"`
+	ProductErrors      int    `json:"product_errors"`
+	StockEvents        int    `json:"stock_events"`
+	ContactsFetched    int    `json:"contacts_fetched"`
+	OrdersFetched      int    `json:"orders_fetched"`
+}
+
+// WhatsAppMessage records a sent WhatsApp message for reach tracking.
+type WhatsAppMessage struct {
+	ID           int64     `json:"id"`
+	Phone        string    `json:"phone"`
+	TemplateName string    `json:"template_name"`
+	Status       string    `json:"status"`
+	MessageID    string    `json:"message_id"`
+	SentAt       time.Time `json:"sent_at"`
+}
+
+// WhatsAppStats holds aggregate stats about WhatsApp message delivery.
+type WhatsAppStats struct {
+	TotalSent    int `json:"total_sent"`
+	TotalSkipped int `json:"total_skipped"`
+	TotalFailed  int `json:"total_failed"`
+	UniquePhones int `json:"unique_phones"`
+}
+
+// SyncRunRecord holds a single sync run entry for the run history.
+type SyncRunRecord struct {
+	ID          int64     `json:"id"`
+	TriggeredBy string    `json:"triggered_by"`
+	Status      string    `json:"status"`
+	StartedAt   time.Time `json:"started_at"`
+	FinishedAt  time.Time `json:"finished_at,omitempty"`
+	Error       string    `json:"error,omitempty"`
+}
 
 // StateStore abstracts sync state persistence so the SQLite
 // implementation can be swapped for tests or other backends.
@@ -20,7 +83,24 @@ type StateStore interface {
 	SetRecordHash(recordID string, hash string) error
 	GetCustomerStatus(customerID string) (string, error)
 	SetCustomerStatus(customerID string, status string) error
+	GetSyncRunStatus() (SyncRunStatus, error)
+	StartSyncRun(triggeredBy string) (int64, error)
+	FinishSyncRun(runID int64, errText string) error
+	SaveSyncSummary(runID int64, summary SyncSummaryData) error
+	GetLatestSyncSummary() (*SyncSummaryData, error)
+	GetRecentSyncRuns(limit int) ([]SyncRunRecord, error)
+	RecordWhatsAppMessage(phone, templateName, status, messageID string) error
+	GetWhatsAppStats() (WhatsAppStats, error)
+	GetRecentWhatsAppMessages(limit int) ([]WhatsAppMessage, error)
+	GetCustomerStatusCounts() (map[string]int, error)
 	Close() error
+}
+
+func NewStore(databaseURL, sqlitePath string) (StateStore, error) {
+	if databaseURL != "" {
+		return NewPostgresStore(databaseURL)
+	}
+	return NewSQLiteStore(sqlitePath)
 }
 
 // SQLiteStore implements StateStore backed by a local SQLite database.
@@ -66,6 +146,39 @@ func migrate(db *sql.DB) error {
 			access_token  TEXT NOT NULL,
 			refresh_token TEXT NOT NULL,
 			updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS sync_runs (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			triggered_by TEXT NOT NULL,
+			status       TEXT NOT NULL,
+			started_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			finished_at  DATETIME,
+			error        TEXT
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS sync_runs_one_running_idx
+			ON sync_runs (status)
+			WHERE status = 'running'`,
+		`CREATE TABLE IF NOT EXISTS sync_summaries (
+			run_id             INTEGER PRIMARY KEY,
+			customers_total    INTEGER NOT NULL DEFAULT 0,
+			customers_upserted INTEGER NOT NULL DEFAULT 0,
+			customers_unchanged INTEGER NOT NULL DEFAULT 0,
+			customer_errors    INTEGER NOT NULL DEFAULT 0,
+			products_total     INTEGER NOT NULL DEFAULT 0,
+			products_upserted  INTEGER NOT NULL DEFAULT 0,
+			products_unchanged INTEGER NOT NULL DEFAULT 0,
+			product_errors     INTEGER NOT NULL DEFAULT 0,
+			stock_events       INTEGER NOT NULL DEFAULT 0,
+			contacts_fetched   INTEGER NOT NULL DEFAULT 0,
+			orders_fetched     INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE TABLE IF NOT EXISTS whatsapp_messages (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			phone         TEXT NOT NULL,
+			template_name TEXT NOT NULL,
+			status        TEXT NOT NULL,
+			message_id    TEXT,
+			sent_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
 	}
 	for _, s := range stmts {
@@ -151,6 +264,113 @@ func (s *SQLiteStore) SetCustomerStatus(customerID string, status string) error 
 	return err
 }
 
+func (s *SQLiteStore) GetSyncRunStatus() (SyncRunStatus, error) {
+	var status SyncRunStatus
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*),
+		        COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
+		   FROM sync_runs`,
+	).Scan(&status.RunsStarted, &status.RunsSucceeded, &status.RunsFailed); err != nil {
+		return status, err
+	}
+
+	var runStatus, startedAt, finishedAt, errText string
+	err := s.db.QueryRow(
+		`SELECT id,
+		        triggered_by,
+		        status,
+		        strftime('%Y-%m-%dT%H:%M:%SZ', started_at),
+		        COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', finished_at), ''),
+		        COALESCE(error, '')
+		   FROM sync_runs
+		  ORDER BY id DESC
+		  LIMIT 1`,
+	).Scan(&status.LastRunID, &status.LastTriggeredBy, &runStatus, &startedAt, &finishedAt, &errText)
+	if err == sql.ErrNoRows {
+		return status, nil
+	}
+	if err != nil {
+		return status, err
+	}
+	status.Running = runStatus == "running"
+	status.LastError = errText
+	status.LastStartedAt, _ = time.Parse(time.RFC3339, startedAt)
+	if finishedAt != "" {
+		status.LastFinishedAt, _ = time.Parse(time.RFC3339, finishedAt)
+		status.LastDuration = status.LastFinishedAt.Sub(status.LastStartedAt).String()
+	}
+	return status, nil
+}
+
+func (s *SQLiteStore) StartSyncRun(triggeredBy string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	staleBefore := now.Add(-staleSyncRunAfter).Format(time.RFC3339)
+	if _, err := tx.Exec(
+		`UPDATE sync_runs
+		    SET status = 'failed',
+		        finished_at = ?,
+		        error = 'sync interrupted before completion'
+		  WHERE status = 'running'
+		    AND started_at < ?`,
+		now.Format(time.RFC3339),
+		staleBefore,
+	); err != nil {
+		return 0, err
+	}
+
+	var running int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM sync_runs WHERE status = 'running'`).Scan(&running); err != nil {
+		return 0, err
+	}
+	if running > 0 {
+		return 0, ErrSyncAlreadyRunning
+	}
+
+	res, err := tx.Exec(
+		`INSERT INTO sync_runs (triggered_by, status, started_at) VALUES (?, 'running', ?)`,
+		triggeredBy,
+		now.Format(time.RFC3339),
+	)
+	if err != nil {
+		if isSQLiteUniqueConstraint(err) {
+			return 0, ErrSyncAlreadyRunning
+		}
+		return 0, err
+	}
+	runID, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return runID, nil
+}
+
+func (s *SQLiteStore) FinishSyncRun(runID int64, errText string) error {
+	status := "succeeded"
+	if errText != "" {
+		status = "failed"
+	}
+	_, err := s.db.Exec(
+		`UPDATE sync_runs
+		    SET status = ?, finished_at = ?, error = ?
+		  WHERE id = ?`,
+		status,
+		time.Now().UTC().Format(time.RFC3339),
+		nullString(errText),
+		runID,
+	)
+	return err
+}
+
 func (s *SQLiteStore) GetOAuthTokens() (string, string, error) {
 	var access, refresh string
 	err := s.db.QueryRow(`SELECT access_token, refresh_token FROM oauth_tokens WHERE id = 1`).Scan(&access, &refresh)
@@ -171,6 +391,140 @@ func (s *SQLiteStore) SetOAuthTokens(accessToken, refreshToken string) error {
 	return err
 }
 
+func (s *SQLiteStore) SaveSyncSummary(runID int64, summary SyncSummaryData) error {
+	_, err := s.db.Exec(
+		`INSERT INTO sync_summaries (run_id, customers_total, customers_upserted, customers_unchanged, customer_errors, products_total, products_upserted, products_unchanged, product_errors, stock_events, contacts_fetched, orders_fetched)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(run_id) DO UPDATE SET
+			customers_total=excluded.customers_total, customers_upserted=excluded.customers_upserted,
+			customers_unchanged=excluded.customers_unchanged, customer_errors=excluded.customer_errors,
+			products_total=excluded.products_total, products_upserted=excluded.products_upserted,
+			products_unchanged=excluded.products_unchanged, product_errors=excluded.product_errors,
+			stock_events=excluded.stock_events, contacts_fetched=excluded.contacts_fetched,
+			orders_fetched=excluded.orders_fetched`,
+		runID, summary.CustomersTotal, summary.CustomersUpserted, summary.CustomersUnchanged, summary.CustomerErrors,
+		summary.ProductsTotal, summary.ProductsUpserted, summary.ProductsUnchanged, summary.ProductErrors,
+		summary.StockEvents, summary.ContactsFetched, summary.OrdersFetched,
+	)
+	return err
+}
+
+func (s *SQLiteStore) GetLatestSyncSummary() (*SyncSummaryData, error) {
+	var d SyncSummaryData
+	err := s.db.QueryRow(
+		`SELECT run_id, customers_total, customers_upserted, customers_unchanged, customer_errors,
+		        products_total, products_upserted, products_unchanged, product_errors,
+		        stock_events, contacts_fetched, orders_fetched
+		   FROM sync_summaries ORDER BY run_id DESC LIMIT 1`,
+	).Scan(&d.RunID, &d.CustomersTotal, &d.CustomersUpserted, &d.CustomersUnchanged, &d.CustomerErrors,
+		&d.ProductsTotal, &d.ProductsUpserted, &d.ProductsUnchanged, &d.ProductErrors,
+		&d.StockEvents, &d.ContactsFetched, &d.OrdersFetched)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+func (s *SQLiteStore) GetRecentSyncRuns(limit int) ([]SyncRunRecord, error) {
+	rows, err := s.db.Query(
+		`SELECT id, triggered_by, status,
+		        strftime('%Y-%m-%dT%H:%M:%SZ', started_at),
+		        COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', finished_at), ''),
+		        COALESCE(error, '')
+		   FROM sync_runs ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runs []SyncRunRecord
+	for rows.Next() {
+		var r SyncRunRecord
+		var startedAt, finishedAt, errText string
+		if err := rows.Scan(&r.ID, &r.TriggeredBy, &r.Status, &startedAt, &finishedAt, &errText); err != nil {
+			return nil, err
+		}
+		r.StartedAt, _ = time.Parse(time.RFC3339, startedAt)
+		if finishedAt != "" {
+			r.FinishedAt, _ = time.Parse(time.RFC3339, finishedAt)
+		}
+		r.Error = errText
+		runs = append(runs, r)
+	}
+	return runs, rows.Err()
+}
+
+func (s *SQLiteStore) RecordWhatsAppMessage(phone, templateName, status, messageID string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO whatsapp_messages (phone, template_name, status, message_id) VALUES (?, ?, ?, ?)`,
+		phone, templateName, status, messageID,
+	)
+	return err
+}
+
+func (s *SQLiteStore) GetWhatsAppStats() (WhatsAppStats, error) {
+	var stats WhatsAppStats
+	err := s.db.QueryRow(
+		`SELECT
+			COALESCE(SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
+			COUNT(DISTINCT CASE WHEN status = 'sent' THEN phone END)
+		 FROM whatsapp_messages`,
+	).Scan(&stats.TotalSent, &stats.TotalSkipped, &stats.TotalFailed, &stats.UniquePhones)
+	return stats, err
+}
+
+func (s *SQLiteStore) GetRecentWhatsAppMessages(limit int) ([]WhatsAppMessage, error) {
+	rows, err := s.db.Query(
+		`SELECT id, phone, template_name, status, COALESCE(message_id, ''),
+		        strftime('%Y-%m-%dT%H:%M:%SZ', sent_at)
+		   FROM whatsapp_messages ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var msgs []WhatsAppMessage
+	for rows.Next() {
+		var m WhatsAppMessage
+		var sentAt string
+		if err := rows.Scan(&m.ID, &m.Phone, &m.TemplateName, &m.Status, &m.MessageID, &sentAt); err != nil {
+			return nil, err
+		}
+		m.SentAt, _ = time.Parse(time.RFC3339, sentAt)
+		msgs = append(msgs, m)
+	}
+	return msgs, rows.Err()
+}
+
+func (s *SQLiteStore) GetCustomerStatusCounts() (map[string]int, error) {
+	rows, err := s.db.Query(`SELECT status, COUNT(*) FROM customer_status GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int)
+	for rows.Next() {
+		var status string
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		counts[status] = count
+	}
+	return counts, rows.Err()
+}
+
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
+}
+
+func nullString(value string) sql.NullString {
+	return sql.NullString{String: value, Valid: value != ""}
+}
+
+func isSQLiteUniqueConstraint(err error) bool {
+	return strings.Contains(err.Error(), "UNIQUE constraint failed")
 }

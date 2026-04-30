@@ -1,0 +1,12 @@
+.git
+.claude
+.env
+.env.local
+bin
+dist
+sync_state.db
+sync.log
+failed_records.log
+*.log
+testconn
+gadgetconnect-server

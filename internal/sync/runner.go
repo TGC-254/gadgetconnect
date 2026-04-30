@@ -23,6 +23,21 @@ const (
 	listBackInStock = "back_in_stock_reachout"
 )
 
+// SyncSummary contains the results of a sync run for display on the dashboard.
+type SyncSummary struct {
+	CustomersTotal     int `json:"customers_total"`
+	CustomersUpserted  int `json:"customers_upserted"`
+	CustomersUnchanged int `json:"customers_unchanged"`
+	CustomerErrors     int `json:"customer_errors"`
+	ProductsTotal      int `json:"products_total"`
+	ProductsUpserted   int `json:"products_upserted"`
+	ProductsUnchanged  int `json:"products_unchanged"`
+	ProductErrors      int `json:"product_errors"`
+	StockEvents        int `json:"stock_events"`
+	ContactsFetched    int `json:"contacts_fetched"`
+	OrdersFetched      int `json:"orders_fetched"`
+}
+
 type Runner struct {
 	zoho              *zoho.Client
 	attio             *attio.Client
@@ -41,9 +56,10 @@ func NewRunner(z *zoho.Client, a *attio.Client, store state.StateStore, lowStock
 	}
 }
 
-func (r *Runner) Run() error {
+func (r *Runner) Run() (*SyncSummary, error) {
 	start := time.Now()
 	log.Println("Starting sync run...")
+	summary := &SyncSummary{}
 
 	// 1. Fetch sales orders from Zoho.
 	orders, err := r.zoho.FetchSalesOrders()
@@ -268,25 +284,37 @@ func (r *Runner) Run() error {
 	}
 
 	elapsed := time.Since(start)
-	var summary strings.Builder
-	fmt.Fprintf(&summary, "Sync complete in %v: %d customers (%d upserted, %d unchanged)",
+	var logMsg strings.Builder
+	fmt.Fprintf(&logMsg, "Sync complete in %v: %d customers (%d upserted, %d unchanged)",
 		elapsed, len(customerSignals), upserted, skipped)
 	if upsertErrors > 0 {
-		fmt.Fprintf(&summary, ", %d errors", upsertErrors)
+		fmt.Fprintf(&logMsg, ", %d errors", upsertErrors)
 	}
 	if len(stockEvents) > 0 {
-		fmt.Fprintf(&summary, ", %d stock events", len(stockEvents))
+		fmt.Fprintf(&logMsg, ", %d stock events", len(stockEvents))
 	}
-	fmt.Fprintf(&summary, ", products: %d upserted, %d unchanged", productsUpserted, productsSkipped)
+	fmt.Fprintf(&logMsg, ", products: %d upserted, %d unchanged", productsUpserted, productsSkipped)
 	if productErrors > 0 {
-		fmt.Fprintf(&summary, ", %d product errors", productErrors)
+		fmt.Fprintf(&logMsg, ", %d product errors", productErrors)
 	}
 	if r.forceFullSync {
-		fmt.Fprintf(&summary, ", force sync enabled")
+		fmt.Fprintf(&logMsg, ", force sync enabled")
 	}
-	log.Println(summary.String())
+	log.Println(logMsg.String())
 
-	return nil
+	summary.CustomersTotal = len(customerSignals)
+	summary.CustomersUpserted = upserted
+	summary.CustomersUnchanged = skipped
+	summary.CustomerErrors = upsertErrors
+	summary.ProductsTotal = len(products)
+	summary.ProductsUpserted = productsUpserted
+	summary.ProductsUnchanged = productsSkipped
+	summary.ProductErrors = productErrors
+	summary.StockEvents = len(stockEvents)
+	summary.ContactsFetched = len(contacts)
+	summary.OrdersFetched = len(orders)
+
+	return summary, nil
 }
 
 func (r *Runner) syncProductCatalog(products []zoho.Product) (map[string]string, int, int, int) {

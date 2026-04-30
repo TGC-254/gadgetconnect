@@ -1,0 +1,94 @@
+# Railway Deployment
+
+This app now runs as a Railway web service with Neon Postgres for durable state.
+
+```text
+Attio webhook -> Gin server on Railway -> WhatsApp Cloud API template message
+```
+
+Neon is the storage backend when `DATABASE_URL` is set. The app creates its own tables for sync state, OAuth tokens, product stock snapshots, record hashes, customer status, and background sync run status.
+
+## Railway Setup
+
+Create a Railway service from the GitHub repository or deploy from the Railway CLI. The repo includes `railway.json` and a Dockerfile, so Railway builds `./cmd/server`, starts the compiled server binary, and checks `/healthz` before promoting a deployment.
+
+Railway injects `PORT`; the server already reads it, so do not hard-code `HTTP_ADDR` unless you need a local override.
+
+## Required Variables
+
+Set these on the Railway service:
+
+```bash
+DATABASE_URL=postgres://USER:PASSWORD@HOST/DB?sslmode=require
+ATTIO_API_KEY=...
+WEB_ADMIN_TOKEN=...
+ATTIO_WEBHOOK_TOKEN=...
+WHATSAPP_TOKEN=...
+WHATSAPP_PHONE_NUMBER_ID=...
+WHATSAPP_GRAPH_VERSION=v25.0
+WHATSAPP_VERIFY_TOKEN=...
+WHATSAPP_TEMPLATE_NAME=
+WHATSAPP_TEMPLATE_LANGUAGE=en
+WHATSAPP_TEMPLATE_PARAM_KEYS=name
+ZOHO_CLIENT_ID=...
+ZOHO_CLIENT_SECRET=...
+ZOHO_REFRESH_TOKEN=...
+ZOHO_ORG_ID=...
+LOW_STOCK_THRESHOLD=10
+FORCE_FULL_SYNC=false
+```
+
+Use the Neon connection string for `DATABASE_URL`. Keep `sslmode=require` in the URL.
+
+## Running Sync
+
+Start a sync from the dashboard or call:
+
+```text
+POST https://YOUR_RAILWAY_DOMAIN/sync
+Authorization: Bearer WEB_ADMIN_TOKEN
+```
+
+The sync runs in the background. Check progress and the latest result with:
+
+```text
+GET https://YOUR_RAILWAY_DOMAIN/api/status
+```
+
+Only one sync can run at a time. The database enforces this with the `sync_runs` table, so a second request returns `409 Conflict` while one is already running.
+
+## Attio WhatsApp Webhook
+
+Configure the Attio workflow to call:
+
+```text
+POST https://YOUR_RAILWAY_DOMAIN/attio/whatsapp
+Authorization: Bearer ATTIO_WEBHOOK_TOKEN
+```
+
+Minimal JSON payload:
+
+```json
+{
+  "name": "Jane Customer",
+  "phone": "2547XXXXXXXX",
+  "status": "lapsed"
+}
+```
+
+Status maps to WhatsApp templates:
+
+- `lapsed` -> `lapsed_reactivation`
+- `risky` or `at risk` -> `risky_checkin`
+- `active`, `warm`, or `new` -> `active_upsell`
+
+Leave `WHATSAPP_TEMPLATE_NAME` blank to use this status mapping. Set it only if every webhook should use the same template.
+
+## Local Development
+
+For local work, either set `DATABASE_URL` to Neon or leave it blank to use the SQLite fallback at `STATE_DB_PATH`.
+
+```bash
+source .env.local
+go run ./cmd/server
+```

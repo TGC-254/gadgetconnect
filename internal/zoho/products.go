@@ -2,6 +2,7 @@ package zoho
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -48,11 +49,14 @@ func (c *Client) FetchProducts() ([]Product, error) {
 
 		body, err := c.Get("/items", params)
 		if err != nil {
+			if errors.Is(err, ErrDailyRateLimit) {
+				return nil, fmt.Errorf("fetching items page %d: %w", page, err)
+			}
 			log.Printf("Items page %d failed, retrying in 5s: %v", page, err)
 			time.Sleep(5 * time.Second)
 			body, err = c.Get("/items", params)
 			if err != nil {
-				log.Printf("Items page %d failed after retry, continuing with %d items collected", page, len(all))
+				log.Printf("Items page %d failed after retry, aborting with %d items collected", page, len(all))
 				return all, fmt.Errorf("fetching items page %d: %w", page, err)
 			}
 		}

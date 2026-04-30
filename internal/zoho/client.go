@@ -2,11 +2,13 @@ package zoho
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,8 @@ const (
 	// Zoho Books allows 100 requests/min. We pace at ~80/min for headroom.
 	requestInterval = 750 * time.Millisecond
 )
+
+var ErrDailyRateLimit = errors.New("zoho daily API limit exceeded")
 
 type Client struct {
 	httpClient   *http.Client
@@ -72,6 +76,42 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token,omitempty"`
 	ExpiresIn    int    `json:"expires_in"`
 	Error        string `json:"error,omitempty"`
+}
+
+type APIError struct {
+	Path       string
+	StatusCode int
+	Code       int
+	Message    string
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	if e.Body != "" {
+		return fmt.Sprintf("zoho %s returned %d: %s", e.Path, e.StatusCode, e.Body)
+	}
+	return fmt.Sprintf("zoho %s returned %d", e.Path, e.StatusCode)
+}
+
+func (e *APIError) Is(target error) bool {
+	return target == ErrDailyRateLimit && e.StatusCode == http.StatusTooManyRequests && e.Code == 45
+}
+
+func newAPIError(path string, statusCode int, body []byte) *APIError {
+	apiErr := &APIError{
+		Path:       path,
+		StatusCode: statusCode,
+		Body:       strings.TrimSpace(string(body)),
+	}
+	var payload struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &payload); err == nil {
+		apiErr.Code = payload.Code
+		apiErr.Message = payload.Message
+	}
+	return apiErr
 }
 
 func (c *Client) RefreshAccessToken() error {
@@ -147,6 +187,11 @@ func (c *Client) doGet(path string, params url.Values, retryOnAuth bool) ([]byte
 	}
 	defer resp.Body.Close()
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
 	// Token expired — refresh and retry once.
 	if resp.StatusCode == http.StatusUnauthorized && retryOnAuth {
 		if err := c.RefreshAccessToken(); err != nil {
@@ -156,20 +201,39 @@ func (c *Client) doGet(path string, params url.Values, retryOnAuth bool) ([]byte
 	}
 
 	// Zoho Books rate limit (429) — wait and retry once.
-	if resp.StatusCode == http.StatusTooManyRequests && retryOnAuth {
-		log.Printf("Zoho Books rate limited, waiting 60s...")
-		time.Sleep(60 * time.Second)
-		return c.doGet(path, params, false)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
+	if resp.StatusCode == http.StatusTooManyRequests {
+		apiErr := newAPIError(path, resp.StatusCode, body)
+		if errors.Is(apiErr, ErrDailyRateLimit) {
+			return nil, apiErr
+		}
+		if retryOnAuth {
+			wait := retryAfter(resp.Header.Get("Retry-After"), 60*time.Second)
+			log.Printf("Zoho Books rate limited, waiting %s...", wait)
+			time.Sleep(wait)
+			return c.doGet(path, params, false)
+		}
+		return nil, apiErr
 	}
 
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("zoho %s returned %d: %s", path, resp.StatusCode, string(body))
+		return nil, newAPIError(path, resp.StatusCode, body)
 	}
 
 	return body, nil
+}
+
+func retryAfter(value string, fallback time.Duration) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fallback
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if retryAt, err := http.ParseTime(value); err == nil {
+		if wait := time.Until(retryAt); wait > 0 {
+			return wait
+		}
+	}
+	return fallback
 }

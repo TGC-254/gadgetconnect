@@ -64,21 +64,21 @@ func (r *Runner) Run() (*SyncSummary, error) {
 	// 1. Fetch sales orders from Zoho.
 	orders, err := r.zoho.FetchSalesOrders()
 	if err != nil {
-		log.Printf("ERROR fetching sales orders: %v (continuing with %d orders)", err, len(orders))
+		return nil, fmt.Errorf("fetching sales orders from Zoho: %w", err)
 	}
 	log.Printf("Fetched %d sales orders from Zoho", len(orders))
 
 	// 2. Fetch products from Zoho.
 	products, err := r.zoho.FetchProducts()
 	if err != nil {
-		log.Printf("ERROR fetching products: %v (continuing with %d products)", err, len(products))
+		return nil, fmt.Errorf("fetching products from Zoho: %w", err)
 	}
 	log.Printf("Fetched %d products from Zoho", len(products))
 
 	// 2b. Fetch contacts from Zoho (for phone numbers and emails).
 	contacts, err := r.zoho.FetchContacts()
 	if err != nil {
-		log.Printf("ERROR fetching contacts: %v (continuing with %d contacts)", err, len(contacts))
+		return nil, fmt.Errorf("fetching contacts from Zoho: %w", err)
 	}
 	log.Printf("Fetched %d contacts from Zoho", len(contacts))
 

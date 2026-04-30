@@ -2,6 +2,7 @@ package zoho
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -86,12 +87,15 @@ func (c *Client) FetchSalesOrders() ([]SalesOrder, error) {
 
 		body, err := c.Get("/invoices", params)
 		if err != nil {
+			if errors.Is(err, ErrDailyRateLimit) {
+				return nil, fmt.Errorf("fetching invoices page %d: %w", page, err)
+			}
 			log.Printf("Invoice page %d failed, retrying in 5s: %v", page, err)
 			time.Sleep(5 * time.Second)
 			body, err = c.Get("/invoices", params)
 			if err != nil {
 				fetchErr = fmt.Errorf("fetching invoices page %d: %w", page, err)
-				log.Printf("Invoice page %d failed after retry, continuing with %d invoices", page, len(allRaw))
+				log.Printf("Invoice page %d failed after retry, aborting with %d invoices collected", page, len(allRaw))
 				break
 			}
 		}

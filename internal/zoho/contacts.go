@@ -2,6 +2,7 @@ package zoho
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -51,11 +52,14 @@ func (c *Client) FetchContacts() ([]Contact, error) {
 
 		body, err := c.Get("/contacts", params)
 		if err != nil {
+			if errors.Is(err, ErrDailyRateLimit) {
+				return nil, fmt.Errorf("fetching contacts page %d: %w", page, err)
+			}
 			log.Printf("Contacts page %d failed, retrying in 5s: %v", page, err)
 			time.Sleep(5 * time.Second)
 			body, err = c.Get("/contacts", params)
 			if err != nil {
-				log.Printf("Contacts page %d failed after retry, continuing with %d contacts", page, len(all))
+				log.Printf("Contacts page %d failed after retry, aborting with %d contacts collected", page, len(all))
 				return all, fmt.Errorf("fetching contacts page %d: %w", page, err)
 			}
 		}

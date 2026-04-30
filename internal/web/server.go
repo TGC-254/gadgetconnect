@@ -3,6 +3,9 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +35,7 @@ type Config struct {
 }
 
 const dashboardCacheTTL = 2 * time.Minute
+const adminCookieName = "gadgetconnect_admin"
 
 type Server struct {
 	runner   *syncsvc.Runner
@@ -80,8 +84,11 @@ func NewServer(runner *syncsvc.Runner, store state.StateStore, attioClient *atti
 func (s *Server) Routes() http.Handler {
 	router := gin.New()
 	router.Use(gin.Logger(), gin.Recovery())
-	router.GET("/", s.handleHome)
+	router.GET("/", s.handleDashboard)
 	router.GET("/dashboard", s.handleDashboard)
+	router.GET("/admin", s.handleAdmin)
+	router.POST("/admin/login", s.handleAdminLogin)
+	router.POST("/admin/logout", s.handleAdminLogout)
 	router.GET("/healthz", s.handleHealth)
 	router.GET("/api/status", s.handleStatus)
 	router.GET("/api/dashboard", s.handleDashboardAPI)
@@ -93,19 +100,48 @@ func (s *Server) Routes() http.Handler {
 	return router
 }
 
-func (s *Server) handleHome(c *gin.Context) {
+func (s *Server) handleAdmin(c *gin.Context) {
+	if !s.hasAdminAccess(c) {
+		s.renderAdminLogin(c, "")
+		return
+	}
+
 	status := s.currentStatus()
 	var body bytes.Buffer
-	if err := dashboardTemplate.Execute(&body, map[string]interface{}{
-		"Status":                  status,
-		"AdminProtected":          s.config.AdminToken != "",
-		"WebhookProtected":        s.config.AttioWebhookToken != "",
-		"WhatsAppConfigured":      s.whatsapp != nil,
-		"DefaultTemplateName":     s.config.DefaultTemplateName,
-		"DefaultTemplateLanguage": s.config.DefaultTemplateLanguage,
+	if err := adminTemplate.Execute(&body, map[string]interface{}{
+		"Status":         status,
+		"AdminProtected": s.config.AdminToken != "",
 	}); err != nil {
-		log.Printf("render dashboard: %v", err)
-		c.String(http.StatusInternalServerError, "failed to render dashboard")
+		log.Printf("render admin: %v", err)
+		c.String(http.StatusInternalServerError, "failed to render admin")
+		return
+	}
+	c.Data(http.StatusOK, "text/html; charset=utf-8", body.Bytes())
+}
+
+func (s *Server) handleAdminLogin(c *gin.Context) {
+	if s.config.AdminToken == "" {
+		c.Redirect(http.StatusSeeOther, "/admin")
+		return
+	}
+	if !s.adminTokenMatches(c.PostForm("admin_token")) {
+		s.renderAdminLogin(c, "Invalid admin password")
+		return
+	}
+	s.setAdminCookie(c, s.adminCookieValue(), int((12 * time.Hour).Seconds()))
+	c.Redirect(http.StatusSeeOther, "/admin")
+}
+
+func (s *Server) handleAdminLogout(c *gin.Context) {
+	s.setAdminCookie(c, "", -1)
+	c.Redirect(http.StatusSeeOther, "/admin")
+}
+
+func (s *Server) renderAdminLogin(c *gin.Context, errText string) {
+	var body bytes.Buffer
+	if err := adminLoginTemplate.Execute(&body, map[string]interface{}{"Error": errText}); err != nil {
+		log.Printf("render admin login: %v", err)
+		c.String(http.StatusInternalServerError, "failed to render admin login")
 		return
 	}
 	c.Data(http.StatusOK, "text/html; charset=utf-8", body.Bytes())
@@ -215,8 +251,12 @@ func (s *Server) handleStartSync(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if strings.Contains(c.GetHeader("Accept"), "text/html") {
-		c.Redirect(http.StatusSeeOther, "/")
+	redirectTo := safeRedirectPath(c.PostForm("redirect"))
+	if redirectTo != "" || strings.Contains(c.GetHeader("Accept"), "text/html") {
+		if redirectTo == "" {
+			redirectTo = "/admin"
+		}
+		c.Redirect(http.StatusSeeOther, redirectTo)
 		return
 	}
 	c.JSON(http.StatusAccepted, gin.H{"status": "started", "run_id": runID})
@@ -357,10 +397,7 @@ func (s *Server) currentStatus() state.SyncRunStatus {
 }
 
 func (s *Server) authorizeAdmin(c *gin.Context) bool {
-	if s.config.AdminToken == "" {
-		return true
-	}
-	if bearerToken(c) == s.config.AdminToken || c.PostForm("admin_token") == s.config.AdminToken || c.GetHeader("X-Admin-Token") == s.config.AdminToken {
+	if s.hasAdminAccess(c) {
 		return true
 	}
 	c.JSON(http.StatusUnauthorized, gin.H{"error": "admin token required"})
@@ -384,6 +421,51 @@ func bearerToken(c *gin.Context) string {
 		return ""
 	}
 	return strings.TrimSpace(auth[len("Bearer "):])
+}
+
+func (s *Server) hasAdminAccess(c *gin.Context) bool {
+	if s.config.AdminToken == "" {
+		return true
+	}
+	if s.adminTokenMatches(bearerToken(c)) || s.adminTokenMatches(c.PostForm("admin_token")) || s.adminTokenMatches(c.GetHeader("X-Admin-Token")) {
+		return true
+	}
+	cookie, err := c.Cookie(adminCookieName)
+	if err != nil {
+		return false
+	}
+	expected := s.adminCookieValue()
+	return subtle.ConstantTimeCompare([]byte(cookie), []byte(expected)) == 1
+}
+
+func (s *Server) adminTokenMatches(candidate string) bool {
+	if s.config.AdminToken == "" {
+		return true
+	}
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.config.AdminToken)) == 1
+}
+
+func (s *Server) adminCookieValue() string {
+	sum := sha256.Sum256([]byte(s.config.AdminToken))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) setAdminCookie(c *gin.Context, value string, maxAge int) {
+	c.SetSameSite(http.SameSiteLaxMode)
+	secure := c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+	c.SetCookie(adminCookieName, value, maxAge, "/", "", secure, true)
+}
+
+func safeRedirectPath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return ""
+	}
+	return path
 }
 
 func extractMarketingContact(payload map[string]interface{}, cfg Config) marketingContact {
@@ -572,74 +654,117 @@ func firstNonBlank(values ...string) string {
 	return ""
 }
 
-var dashboardTemplate = template.Must(template.New("dashboard").Parse(`<!doctype html>
+var adminTemplate = template.Must(template.New("admin").Parse(`<!doctype html>
 <html lang="en">
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
-	<title>GadgetConnect Sync</title>
+	<title>GadgetConnect Admin</title>
 	<style>
 		:root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+		* { box-sizing: border-box; }
 		body { margin: 0; background: #f6f7f9; color: #171a1f; }
-		header { background: #ffffff; border-bottom: 1px solid #d8dde6; padding: 18px 24px; }
-		main { max-width: 1040px; margin: 0 auto; padding: 24px; }
-		h1 { font-size: 24px; margin: 0; }
-		h2 { font-size: 16px; margin: 0 0 12px; }
-		.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
-		.card { background: #ffffff; border: 1px solid #d8dde6; border-radius: 8px; padding: 16px; }
-		.metric { font-size: 28px; font-weight: 700; margin: 6px 0; }
-		.muted { color: #5d6675; font-size: 14px; }
-		.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-		input { min-width: 240px; padding: 10px 12px; border: 1px solid #c5ccd8; border-radius: 6px; font-size: 14px; }
-		button { padding: 10px 14px; border: 0; border-radius: 6px; background: #1264a3; color: white; font-weight: 650; cursor: pointer; }
-		button:disabled { background: #8fa2b8; cursor: wait; }
-		code { background: #eef1f5; border-radius: 4px; padding: 2px 5px; }
-		dl { display: grid; grid-template-columns: 170px 1fr; gap: 8px 12px; margin: 0; font-size: 14px; }
-		dt { color: #5d6675; }
-		dd { margin: 0; }
-		.status { display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; border-radius: 999px; background: #e8f4ec; color: #17663a; font-weight: 650; font-size: 13px; }
-		.status.running { background: #fff3cd; color: #8a5a00; }
+		header { background: #ffffff; border-bottom: 1px solid #d8dde6; padding: 18px 24px; display: flex; align-items: center; justify-content: space-between; }
+		header h1 { font-size: 20px; margin: 0; }
+		main { max-width: 520px; margin: 48px auto; padding: 0 24px; }
+		.card { background: #ffffff; border: 1px solid #d8dde6; border-radius: 10px; padding: 24px; }
+		.card h2 { font-size: 15px; color: #5d6675; text-transform: uppercase; letter-spacing: 0.5px; margin: 0 0 16px; font-weight: 600; }
+		.metric { font-size: 32px; font-weight: 700; margin: 4px 0; }
+		.muted { color: #5d6675; font-size: 13px; }
+		.pill { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-weight: 600; font-size: 12px; }
+		.status-running { background: #fff3cd; color: #8a5a00; }
+		.status-idle { background: #e8f4ec; color: #17663a; }
+		.field { margin-top: 16px; }
+		.field label { display: block; font-size: 13px; font-weight: 600; color: #5d6675; margin-bottom: 6px; }
+		.field input { width: 100%; padding: 10px 12px; border: 1px solid #c5ccd8; border-radius: 6px; font-size: 14px; }
+		.btn { display: block; width: 100%; margin-top: 16px; padding: 12px; border: 0; border-radius: 8px; background: #1264a3; color: white; font-weight: 650; font-size: 15px; cursor: pointer; }
+		.btn:disabled { background: #8fa2b8; cursor: wait; }
+		.last-run { margin-top: 20px; padding-top: 16px; border-top: 1px solid #eef1f5; }
+		.last-run dl { display: grid; grid-template-columns: 110px 1fr; gap: 6px 12px; margin: 0; font-size: 13px; }
+		.last-run dt { color: #5d6675; }
+		.last-run dd { margin: 0; }
+		.error-text { color: #b91c1c; }
+		.nav-link { font-size: 13px; color: #1264a3; text-decoration: none; font-weight: 600; }
+		.nav-link:hover { text-decoration: underline; }
+		.link-button { border: 0; background: transparent; color: #1264a3; font-size: 13px; font-weight: 600; cursor: pointer; padding: 0; }
+		.link-button:hover { text-decoration: underline; }
 	</style>
 </head>
 <body>
 	<header>
-		<h1>GadgetConnect Sync</h1>
-		<div class="muted">Zoho to Attio sync and WhatsApp marketing webhook</div>
+		<h1>GadgetConnect Admin</h1>
+		<div style="display:flex;gap:14px;align-items:center">
+			<a href="/" class="nav-link">View Dashboard</a>
+			{{if .AdminProtected}}<form method="post" action="/admin/logout" style="margin:0"><button class="link-button" type="submit">Log out</button></form>{{end}}
+		</div>
 	</header>
 	<main>
-		<div class="grid">
-			<section class="card">
-				<h2>Sync</h2>
-				<div class="status {{if .Status.Running}}running{{end}}">{{if .Status.Running}}Running{{else}}Idle{{end}}</div>
-				<div class="metric">{{.Status.RunsSucceeded}} successful</div>
-				<div class="muted">{{if .Status.LastDuration}}Last duration: {{.Status.LastDuration}}{{else}}No completed run in this process{{end}}</div>
-				<form method="post" action="/sync" style="margin-top:16px">
-					<div class="row">
-						{{if .AdminProtected}}<input name="admin_token" type="password" placeholder="Admin token" autocomplete="current-password">{{end}}
-						<button type="submit" {{if .Status.Running}}disabled{{end}}>Run Sync</button>
-					</div>
-				</form>
-			</section>
-			<section class="card">
-				<h2>WhatsApp</h2>
+		<div class="card">
+			<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+				<h2 style="margin:0">Sync Control</h2>
+				<span class="pill {{if .Status.Running}}status-running{{else}}status-idle{{end}}">
+					{{if .Status.Running}}Syncing...{{else}}Idle{{end}}
+				</span>
+			</div>
+
+			<div class="metric">{{.Status.RunsSucceeded}} <span style="font-size:14px;font-weight:400;color:#5d6675">successful runs</span></div>
+			<div class="muted">{{.Status.RunsFailed}} failed</div>
+
+			<form method="post" action="/sync">
+				<input type="hidden" name="redirect" value="/admin">
+				<button type="submit" class="btn" {{if .Status.Running}}disabled{{end}}>
+					{{if .Status.Running}}Sync In Progress...{{else}}Run Sync Now{{end}}
+				</button>
+			</form>
+
+			{{if not .Status.LastStartedAt.IsZero}}
+			<div class="last-run">
+				<h2>Last Run</h2>
 				<dl>
-					<dt>Cloud API</dt><dd>{{if .WhatsAppConfigured}}Configured{{else}}Missing env vars{{end}}</dd>
-					<dt>Template</dt><dd><code>{{.DefaultTemplateName}}</code></dd>
-					<dt>Language</dt><dd><code>{{.DefaultTemplateLanguage}}</code></dd>
-					<dt>Attio webhook</dt><dd><code>POST /attio/whatsapp</code></dd>
-					<dt>Webhook auth</dt><dd>{{if .WebhookProtected}}Bearer token{{else}}Not configured{{end}}</dd>
+					<dt>Started</dt><dd>{{.Status.LastStartedAt}}</dd>
+					<dt>Finished</dt><dd>{{if .Status.LastFinishedAt.IsZero}}-{{else}}{{.Status.LastFinishedAt}}{{end}}</dd>
+					<dt>Duration</dt><dd>{{if .Status.LastDuration}}{{.Status.LastDuration}}{{else}}-{{end}}</dd>
+					<dt>Triggered by</dt><dd>{{if .Status.LastTriggeredBy}}{{.Status.LastTriggeredBy}}{{else}}-{{end}}</dd>
+					{{if .Status.LastError}}<dt>Error</dt><dd class="error-text">{{.Status.LastError}}</dd>{{end}}
 				</dl>
-			</section>
+			</div>
+			{{end}}
 		</div>
-		<section class="card" style="margin-top:16px">
-			<h2>Last Run</h2>
-			<dl>
-				<dt>Started</dt><dd>{{if .Status.LastStartedAt.IsZero}}-{{else}}{{.Status.LastStartedAt}}{{end}}</dd>
-				<dt>Finished</dt><dd>{{if .Status.LastFinishedAt.IsZero}}-{{else}}{{.Status.LastFinishedAt}}{{end}}</dd>
-				<dt>Triggered by</dt><dd>{{if .Status.LastTriggeredBy}}{{.Status.LastTriggeredBy}}{{else}}-{{end}}</dd>
-				<dt>Error</dt><dd>{{if .Status.LastError}}{{.Status.LastError}}{{else}}-{{end}}</dd>
-			</dl>
-		</section>
+	</main>
+</body>
+</html>`))
+
+var adminLoginTemplate = template.Must(template.New("admin-login").Parse(`<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>GadgetConnect Admin</title>
+	<style>
+		:root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+		* { box-sizing: border-box; }
+		body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f6f7f9; color: #171a1f; padding: 24px; }
+		.card { width: 100%; max-width: 420px; background: #ffffff; border: 1px solid #d8dde6; border-radius: 10px; padding: 24px; }
+		h1 { font-size: 20px; margin: 0 0 6px; }
+		p { margin: 0 0 18px; color: #5d6675; font-size: 14px; }
+		label { display: block; font-size: 13px; font-weight: 600; color: #5d6675; margin-bottom: 6px; }
+		input { width: 100%; padding: 11px 12px; border: 1px solid #c5ccd8; border-radius: 6px; font-size: 14px; }
+		button { display: block; width: 100%; margin-top: 16px; padding: 12px; border: 0; border-radius: 8px; background: #1264a3; color: white; font-weight: 650; font-size: 15px; cursor: pointer; }
+		.error { background: #fee2e2; color: #991b1b; border-radius: 6px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px; }
+		.nav-link { display: inline-block; margin-top: 14px; color: #1264a3; text-decoration: none; font-size: 13px; font-weight: 600; }
+	</style>
+</head>
+<body>
+	<main class="card">
+		<h1>GadgetConnect Admin</h1>
+		<p>Admin access is required to run sync jobs.</p>
+		{{if .Error}}<div class="error">{{.Error}}</div>{{end}}
+		<form method="post" action="/admin/login">
+			<label for="admin_token">Admin password</label>
+			<input id="admin_token" name="admin_token" type="password" autocomplete="current-password" autofocus>
+			<button type="submit">Continue</button>
+		</form>
+		<a href="/" class="nav-link">Back to dashboard</a>
 	</main>
 </body>
 </html>`))

@@ -34,6 +34,8 @@ func main() {
 	createObject("customers", "Customer", "Customers")
 	fmt.Println("\n=== Creating 'products' object ===")
 	createObject("products", "Product", "Products")
+	fmt.Println("\n=== Creating 'customer_purchases' object ===")
+	createObject("customer_purchases", "Customer Purchase", "Customer Purchases")
 
 	// 2. Create attributes on the products object.
 	fmt.Println("\n=== Creating product attributes ===")
@@ -68,6 +70,14 @@ func main() {
 		{Title: "Stock", Slug: "stock", Type: "number", Required: true},
 		{Title: "Stock", Slug: "stock_2", Type: "number", Required: true},
 		{Title: "Stock On Hand", Slug: "stock_on_hand", Type: "number"},
+		{Title: "Units Sold", Slug: "units_sold", Type: "number"},
+		{Title: "Sales Count", Slug: "sales_count", Type: "number"},
+		{Title: "Sales Revenue", Slug: "sales_revenue", Type: "currency", Config: map[string]interface{}{
+			"currency": map[string]interface{}{
+				"default_currency_code": "KES",
+				"display_type":          "symbol",
+			},
+		}},
 	}
 	for _, a := range productAttrs {
 		createAttribute("objects", "products", a)
@@ -102,6 +112,13 @@ func main() {
 		{Title: "Last WhatsApp Interaction Date", Slug: "last_whatsapp_interaction_date", Type: "date"},
 		{Title: "Days Since Last Purchase", Slug: "days_since_last_purchase", Type: "number"},
 		{Title: "Purchase Count", Slug: "purchase_count", Type: "number"},
+		{Title: "Invoice Count", Slug: "invoice_count", Type: "number"},
+		{Title: "Product Line Item Count", Slug: "product_line_item_count", Type: "number"},
+		{Title: "Distinct Products Bought", Slug: "distinct_products_bought", Type: "number"},
+		{Title: "Units Bought", Slug: "units_bought", Type: "number"},
+		{Title: "All Products Bought", Slug: "all_products_bought", Type: "text"},
+		{Title: "Top Products Bought", Slug: "top_products_bought", Type: "text"},
+		{Title: "Recent Products Bought", Slug: "recent_products_bought", Type: "text"},
 		{Title: "Total Spent", Slug: "total_spent", Type: "currency", Config: map[string]interface{}{
 			"currency": map[string]interface{}{
 				"default_currency_code": "KES",
@@ -121,6 +138,7 @@ func main() {
 		{Title: "Campaign Stage", Slug: "campaign_stage", Type: "select"},
 		{Title: "Do Not Contact", Slug: "do_not_contact", Type: "select"},
 		{Title: "Last Product Zoho ID", Slug: "last_product_zoho_id", Type: "text"},
+		{Title: "Last Product Category", Slug: "last_product_category", Type: "text"},
 		{Title: "Last Product", Slug: "last_product", Type: "record-reference", Config: map[string]interface{}{
 			"record_reference": map[string]interface{}{
 				"allowed_objects": []string{"products"},
@@ -128,6 +146,19 @@ func main() {
 		}},
 		{Title: "Last Stock Signal", Slug: "last_stock_signal", Type: "text"},
 		{Title: "Last Signal At", Slug: "last_signal_at", Type: "timestamp"},
+		{Title: "Recommended Action", Slug: "recommended_action", Type: "text"},
+		{Title: "Recommended Product", Slug: "recommended_product", Type: "text"},
+		{Title: "Recommendation Reason", Slug: "recommendation_reason", Type: "text"},
+		{Title: "Recommendation Confidence", Slug: "recommendation_confidence", Type: "number"},
+		{Title: "Last Recommendation At", Slug: "last_recommendation_at", Type: "timestamp"},
+		{Title: "WhatsApp Template Required", Slug: "whatsapp_template_required", Type: "text"},
+		{Title: "Bot Grade", Slug: "bot_grade", Type: "text"},
+		{Title: "Last WhatsApp Reply At", Slug: "last_whatsapp_reply_at", Type: "timestamp"},
+		{Title: "WhatsApp Intent", Slug: "whatsapp_intent", Type: "text"},
+		{Title: "Conversation SID", Slug: "conversation_sid", Type: "text"},
+		{Title: "Last WhatsApp Message", Slug: "last_whatsapp_message", Type: "text"},
+		{Title: "Last Twilio Message SID", Slug: "last_twilio_message_sid", Type: "text"},
+		{Title: "Last WhatsApp Status", Slug: "last_whatsapp_status", Type: "text"},
 	}
 	for _, a := range customerAttrs {
 		createAttribute("objects", "customers", a)
@@ -143,7 +174,48 @@ func main() {
 		createSelectOption("customers", "campaign_stage", option)
 	}
 
-	// 4. Create lists for workflow triggers.
+	// 4. Create attributes on the customer_purchases object.
+	fmt.Println("\n=== Creating customer purchase attributes ===")
+	purchaseAttrs := []attribute{
+		{Title: "Zoho Purchase Line ID", Slug: "zoho_purchase_line_id", Type: "text", Unique: true, Required: true},
+		{Title: "Name", Slug: "name", Type: "text", Required: true},
+		{Title: "Zoho Invoice ID", Slug: "zoho_invoice_id", Type: "text"},
+		{Title: "Invoice Date", Slug: "invoice_date", Type: "date"},
+		{Title: "Zoho Customer ID", Slug: "zoho_customer_id", Type: "text"},
+		{Title: "Customer Name", Slug: "customer_name", Type: "text"},
+		{Title: "Customer", Slug: "customer", Type: "record-reference", Config: map[string]interface{}{
+			"record_reference": map[string]interface{}{
+				"allowed_objects": []string{"customers"},
+			},
+		}},
+		{Title: "Zoho Product ID", Slug: "zoho_product_id", Type: "text"},
+		{Title: "Product Name", Slug: "product_name", Type: "text"},
+		{Title: "Product Category", Slug: "product_category", Type: "text"},
+		{Title: "Product", Slug: "product", Type: "record-reference", Config: map[string]interface{}{
+			"record_reference": map[string]interface{}{
+				"allowed_objects": []string{"products"},
+			},
+		}},
+		{Title: "Quantity", Slug: "quantity", Type: "number"},
+		{Title: "Line Revenue", Slug: "line_revenue", Type: "currency", Config: map[string]interface{}{
+			"currency": map[string]interface{}{
+				"default_currency_code": "KES",
+				"display_type":          "symbol",
+			},
+		}},
+		{Title: "Invoice Total", Slug: "invoice_total", Type: "currency", Config: map[string]interface{}{
+			"currency": map[string]interface{}{
+				"default_currency_code": "KES",
+				"display_type":          "symbol",
+			},
+		}},
+		{Title: "Purchase Line Index", Slug: "purchase_line_index", Type: "number"},
+	}
+	for _, a := range purchaseAttrs {
+		createAttribute("objects", "customer_purchases", a)
+	}
+
+	// 5. Create lists for workflow triggers.
 	fmt.Println("\n=== Creating lists ===")
 	lists := []list{
 		{Name: "At Risk Customers", Slug: "at_risk_customers"},
@@ -154,7 +226,7 @@ func main() {
 		createList(l)
 	}
 
-	// 5. Add product_name attribute to the back-in-stock list.
+	// 6. Add product_name attribute to the back-in-stock list.
 	fmt.Println("\n=== Adding list attributes ===")
 	createAttribute("lists", "back_in_stock_reachout", attribute{
 		Title: "Product Name",

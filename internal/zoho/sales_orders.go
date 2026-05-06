@@ -37,20 +37,18 @@ type invoiceListResponse struct {
 }
 
 type invoiceRaw struct {
-	InvoiceID                string        `json:"invoice_id"`
-	CustomerID               string        `json:"customer_id"`
-	CustomerName             string        `json:"customer_name"`
-	Email                    string        `json:"email"`
-	Phone                    string        `json:"phone"`
-	Date                     string        `json:"date"`
-	Total                    float64       `json:"total"`
-	Status                   string        `json:"status"`
-	LineItems                []lineItemRaw `json:"line_items"`
-	ContactPersonsAssociated []struct {
-		Email  string `json:"email"`
-		Phone  string `json:"phone"`
-		Mobile string `json:"mobile"`
-	} `json:"contact_persons_associated"`
+	InvoiceID                string             `json:"invoice_id"`
+	CustomerID               string             `json:"customer_id"`
+	CustomerName             string             `json:"customer_name"`
+	Email                    string             `json:"email"`
+	Phone                    string             `json:"phone"`
+	BillingAddress           addressRaw         `json:"billing_address"`
+	ShippingAddress          addressRaw         `json:"shipping_address"`
+	Date                     string             `json:"date"`
+	Total                    float64            `json:"total"`
+	Status                   string             `json:"status"`
+	LineItems                []lineItemRaw      `json:"line_items"`
+	ContactPersonsAssociated []contactPersonRaw `json:"contact_persons_associated"`
 	// The list endpoint includes item_name for single-item invoices.
 	ItemName string `json:"item_name"`
 }
@@ -72,18 +70,35 @@ type invoiceDetailResponse struct {
 // Uses ONLY the list endpoint (fast). Line item details are fetched
 // separately via FetchInvoiceLineItems for specific invoices.
 func (c *Client) FetchSalesOrders() ([]SalesOrder, error) {
+	return c.fetchSalesOrders(url.Values{
+		"status":      {"paid"},
+		"sort_column": {"date"},
+		"sort_order":  {"D"},
+	}, "invoices")
+}
+
+// FetchSalesOrdersForCustomer fetches paid invoices for a single Zoho customer.
+func (c *Client) FetchSalesOrdersForCustomer(customerID string) ([]SalesOrder, error) {
+	if customerID == "" {
+		return nil, nil
+	}
+	return c.fetchSalesOrders(url.Values{
+		"customer_id": {customerID},
+		"status":      {"paid"},
+		"sort_column": {"date"},
+		"sort_order":  {"D"},
+	}, "customer invoices")
+}
+
+func (c *Client) fetchSalesOrders(baseParams url.Values, label string) ([]SalesOrder, error) {
 	var allRaw []invoiceRaw
 	page := 1
 	var fetchErr error
 
 	for {
-		params := url.Values{
-			"page":        {fmt.Sprintf("%d", page)},
-			"per_page":    {"200"},
-			"status":      {"paid"},
-			"sort_column": {"date"},
-			"sort_order":  {"D"},
-		}
+		params := cloneValues(baseParams)
+		params.Set("page", fmt.Sprintf("%d", page))
+		params.Set("per_page", "200")
 
 		body, err := c.Get("/invoices", params)
 		if err != nil {
@@ -107,7 +122,7 @@ func (c *Client) FetchSalesOrders() ([]SalesOrder, error) {
 		}
 
 		allRaw = append(allRaw, resp.Invoices...)
-		log.Printf("Fetched invoice page %d (%d invoices total)", page, len(allRaw))
+		log.Printf("Fetched %s page %d (%d invoices total)", label, page, len(allRaw))
 
 		if !resp.PageContext.HasMorePage {
 			break
@@ -151,6 +166,14 @@ func (c *Client) FetchSalesOrders() ([]SalesOrder, error) {
 	return orders, fetchErr
 }
 
+func cloneValues(values url.Values) url.Values {
+	cloned := make(url.Values, len(values))
+	for key, vals := range values {
+		cloned[key] = append([]string(nil), vals...)
+	}
+	return cloned
+}
+
 func convertLineItems(raw []lineItemRaw) []LineItem {
 	items := make([]LineItem, 0, len(raw))
 	for _, li := range raw {
@@ -166,10 +189,10 @@ func convertLineItems(raw []lineItemRaw) []LineItem {
 
 func invoiceContactDetails(inv invoiceRaw) (email string, phone string) {
 	email = inv.Email
-	phone = inv.Phone
+	phone = firstNonEmpty(inv.Phone, inv.BillingAddress.Phone, inv.ShippingAddress.Phone)
 	for _, person := range inv.ContactPersonsAssociated {
 		if email == "" {
-			email = person.Email
+			email = person.email()
 		}
 		if phone == "" {
 			phone = person.Mobile

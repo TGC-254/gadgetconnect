@@ -24,7 +24,7 @@ type Recommendation struct {
 // what the customer already bought. Focuses on protection, productivity,
 // and lifestyle enhancement.
 func GetRecommendations(productName string) []Recommendation {
-	category := classifyProduct(productName)
+	category := InferCategory(productName)
 
 	switch category {
 	case CategoryPhone:
@@ -72,8 +72,8 @@ func GetRecommendations(productName string) []Recommendation {
 	}
 }
 
-// classifyProduct determines the product category from its name using keyword matching.
-func classifyProduct(name string) ProductCategory {
+// InferCategory determines the product category from its name using keyword matching.
+func InferCategory(name string) ProductCategory {
 	lower := strings.ToLower(name)
 
 	phoneKeywords := []string{"iphone", "samsung galaxy s", "samsung galaxy a", "pixel", "redmi", "tecno", "infinix", "oppo", "vivo", "phone", "samsung galaxy z"}

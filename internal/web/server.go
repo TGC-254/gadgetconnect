@@ -20,7 +20,9 @@ import (
 	"gadgetconnect/internal/attio"
 	"gadgetconnect/internal/state"
 	syncsvc "gadgetconnect/internal/sync"
+	"gadgetconnect/internal/twilio"
 	"gadgetconnect/internal/whatsapp"
+	"gadgetconnect/internal/zoho"
 
 	"github.com/gin-gonic/gin"
 )
@@ -32,6 +34,8 @@ type Config struct {
 	DefaultTemplateName      string
 	DefaultTemplateLanguage  string
 	DefaultTemplateParamKeys []string
+	CustomerActionObject     string
+	TwilioWebhookAuthToken   string
 }
 
 const dashboardCacheTTL = 2 * time.Minute
@@ -42,6 +46,8 @@ type Server struct {
 	store    state.StateStore
 	attio    *attio.Client
 	whatsapp *whatsapp.Client
+	twilio   *twilio.Client
+	zoho     *zoho.Client
 	config   Config
 
 	mu sync.Mutex
@@ -65,18 +71,23 @@ type marketingContact struct {
 	DoNotContact      string   `json:"do_not_contact,omitempty"`
 }
 
-func NewServer(runner *syncsvc.Runner, store state.StateStore, attioClient *attio.Client, whatsappClient *whatsapp.Client, cfg Config) *Server {
+func NewServer(runner *syncsvc.Runner, store state.StateStore, attioClient *attio.Client, whatsappClient *whatsapp.Client, twilioClient *twilio.Client, zohoClient *zoho.Client, cfg Config) *Server {
 	if len(cfg.DefaultTemplateParamKeys) == 0 {
 		cfg.DefaultTemplateParamKeys = []string{"name"}
 	}
 	if strings.TrimSpace(cfg.DefaultTemplateLanguage) == "" {
 		cfg.DefaultTemplateLanguage = "en"
 	}
+	if strings.TrimSpace(cfg.CustomerActionObject) == "" {
+		cfg.CustomerActionObject = "customers"
+	}
 	return &Server{
 		runner:   runner,
 		store:    store,
 		attio:    attioClient,
 		whatsapp: whatsappClient,
+		twilio:   twilioClient,
+		zoho:     zohoClient,
 		config:   cfg,
 	}
 }
@@ -97,6 +108,8 @@ func (s *Server) Routes() http.Handler {
 	router.POST("/webhooks/whatsapp", s.handleWhatsAppWebhook)
 	router.POST("/attio/whatsapp", s.handleAttioWhatsApp)
 	router.POST("/webhooks/attio/whatsapp", s.handleAttioWhatsApp)
+	router.POST("/customer-action-check", s.handleCustomerActionCheck)
+	router.POST("/webhooks/twilio/whatsapp", s.handleTwilioWhatsAppWebhook)
 	return router
 }
 

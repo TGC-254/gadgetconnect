@@ -30,6 +30,11 @@ WHATSAPP_VERIFY_TOKEN=...
 WHATSAPP_TEMPLATE_NAME=
 WHATSAPP_TEMPLATE_LANGUAGE=en
 WHATSAPP_TEMPLATE_PARAM_KEYS=name
+TWILIO_ACCOUNT_SID=
+TWILIO_AUTH_TOKEN=
+TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
+TWILIO_WEBHOOK_AUTH_TOKEN=
+ATTIO_CUSTOMER_ACTION_OBJECT=customers
 ZOHO_CLIENT_ID=...
 ZOHO_CLIENT_SECRET=...
 ZOHO_REFRESH_TOKEN=...
@@ -57,6 +62,24 @@ GET https://YOUR_RAILWAY_DOMAIN/api/status
 
 Only one sync can run at a time. The database enforces this with the `sync_runs` table, so a second request returns `409 Conflict` while one is already running.
 
+Product sync also updates product sales metrics from paid Zoho invoices:
+
+- `units_sold`: total quantity sold
+- `sales_count`: number of paid orders containing the product
+- `sales_revenue`: paid invoice revenue attributed to that product
+
+Customer sync also builds a curated customer product profile:
+
+- `invoice_count`: number of paid invoices/orders
+- `product_line_item_count`: number of invoice product rows
+- `distinct_products_bought`: number of unique products bought
+- `units_bought`: total quantity bought
+- `all_products_bought`: readable summary such as `iPhone 13, iPhone Charger, Phone Case`
+- `top_products_bought`: top products with quantity and spend
+- `recent_products_bought`: recent purchase dates and product names
+
+For structured profile views, sync creates one `customer_purchases` record per paid invoice line item and links it to the customer and product when record IDs are available.
+
 ## Attio WhatsApp Webhook
 
 Configure the Attio workflow to call:
@@ -83,6 +106,44 @@ Status maps to WhatsApp templates:
 - `active`, `warm`, or `new` -> `active_upsell`
 
 Leave `WHATSAPP_TEMPLATE_NAME` blank to use this status mapping. Set it only if every webhook should use the same template.
+
+## Attio Customer Action Check
+
+Configure an Attio workflow HTTP step to call:
+
+```text
+POST https://YOUR_RAILWAY_DOMAIN/customer-action-check
+Authorization: Bearer ATTIO_WEBHOOK_TOKEN
+```
+
+Recommended JSON payload:
+
+```json
+{
+  "attio_record_id": "ATTIO_RECORD_ID",
+  "attio_object": "customers",
+  "zoho_customer_id": "ZOHO_CUSTOMER_ID",
+  "name": "Jane Customer",
+  "phone": "2547XXXXXXXX",
+  "email": "jane@example.com",
+  "ltv": 75000,
+  "customer_status": "At Risk",
+  "do_not_contact": "No",
+  "last_whatsapp_reply_at": "2026-05-01T10:00:00Z"
+}
+```
+
+The backend enriches the customer from Zoho invoices, chooses a recommendation, updates the Attio record when the target fields exist, and returns JSON for Attio workflow branching.
+
+## Twilio WhatsApp Webhook
+
+Set the Twilio WhatsApp inbound message webhook to:
+
+```text
+POST https://YOUR_RAILWAY_DOMAIN/webhooks/twilio/whatsapp
+```
+
+The backend validates `X-Twilio-Signature` when `TWILIO_WEBHOOK_AUTH_TOKEN` or `TWILIO_AUTH_TOKEN` is set, classifies the reply intent, updates Attio, and creates a WhatsApp reply note.
 
 ## Local Development
 

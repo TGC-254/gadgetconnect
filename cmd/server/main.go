@@ -11,6 +11,7 @@ import (
 	"gadgetconnect/internal/attio"
 	"gadgetconnect/internal/state"
 	"gadgetconnect/internal/sync"
+	"gadgetconnect/internal/twilio"
 	"gadgetconnect/internal/web"
 	"gadgetconnect/internal/whatsapp"
 	"gadgetconnect/internal/zoho"
@@ -57,21 +58,40 @@ func main() {
 		log.Println("WhatsApp client disabled: WHATSAPP_TOKEN/WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID are not set")
 	}
 
+	var twilioClient *twilio.Client
+	if cfg.twilioAccountSID != "" || cfg.twilioAuthToken != "" || cfg.twilioWhatsAppFrom != "" {
+		twilioClient, err = twilio.NewClient(twilio.Config{
+			AccountSID:   cfg.twilioAccountSID,
+			AuthToken:    cfg.twilioAuthToken,
+			WhatsAppFrom: cfg.twilioWhatsAppFrom,
+		})
+		if err != nil {
+			log.Fatalf("Failed to create Twilio client: %v", err)
+		}
+	} else {
+		log.Println("Twilio client disabled: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_WHATSAPP_FROM are not set")
+	}
+
 	if cfg.webAdminToken == "" {
 		log.Println("WARNING: WEB_ADMIN_TOKEN is not set — POST /sync is unprotected and anyone can trigger syncs")
 	}
 	if cfg.attioWebhookToken == "" {
-		log.Println("WARNING: ATTIO_WEBHOOK_TOKEN is not set — /attio/whatsapp is unprotected and anyone can send WhatsApp messages")
+		log.Println("WARNING: ATTIO_WEBHOOK_TOKEN is not set — Attio webhook endpoints are unprotected")
+	}
+	if cfg.twilioWebhookAuthToken == "" {
+		log.Println("WARNING: TWILIO_WEBHOOK_AUTH_TOKEN/TWILIO_AUTH_TOKEN is not set — /webhooks/twilio/whatsapp signature validation is disabled")
 	}
 
 	runner := sync.NewRunner(zohoClient, attioClient, store, cfg.lowStockThreshold, cfg.forceFullSync)
-	server := web.NewServer(runner, store, attioClient, whatsappClient, web.Config{
+	server := web.NewServer(runner, store, attioClient, whatsappClient, twilioClient, zohoClient, web.Config{
 		AdminToken:               cfg.webAdminToken,
 		AttioWebhookToken:        cfg.attioWebhookToken,
 		WhatsAppVerifyToken:      cfg.whatsappVerifyToken,
 		DefaultTemplateName:      cfg.whatsappTemplateName,
 		DefaultTemplateLanguage:  cfg.whatsappTemplateLanguage,
 		DefaultTemplateParamKeys: cfg.whatsappTemplateParamKeys,
+		CustomerActionObject:     cfg.customerActionObject,
+		TwilioWebhookAuthToken:   cfg.twilioWebhookAuthToken,
 	})
 
 	httpServer := &http.Server{
@@ -106,6 +126,11 @@ type config struct {
 	whatsappTemplateName      string
 	whatsappTemplateLanguage  string
 	whatsappTemplateParamKeys []string
+	twilioAccountSID          string
+	twilioAuthToken           string
+	twilioWhatsAppFrom        string
+	twilioWebhookAuthToken    string
+	customerActionObject      string
 }
 
 func loadConfig() config {
@@ -129,6 +154,11 @@ func loadConfig() config {
 		whatsappTemplateName:      os.Getenv("WHATSAPP_TEMPLATE_NAME"),
 		whatsappTemplateLanguage:  envDefault("WHATSAPP_TEMPLATE_LANGUAGE", "en"),
 		whatsappTemplateParamKeys: envCSV("WHATSAPP_TEMPLATE_PARAM_KEYS", []string{"name"}),
+		twilioAccountSID:          os.Getenv("TWILIO_ACCOUNT_SID"),
+		twilioAuthToken:           os.Getenv("TWILIO_AUTH_TOKEN"),
+		twilioWhatsAppFrom:        os.Getenv("TWILIO_WHATSAPP_FROM"),
+		twilioWebhookAuthToken:    envDefault("TWILIO_WEBHOOK_AUTH_TOKEN", os.Getenv("TWILIO_AUTH_TOKEN")),
+		customerActionObject:      envDefault("ATTIO_CUSTOMER_ACTION_OBJECT", "customers"),
 	}
 }
 

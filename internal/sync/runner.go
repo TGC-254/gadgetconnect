@@ -88,6 +88,18 @@ func (r *Runner) Run() (*SyncSummary, error) {
 		contactByID[ct.ID] = ct
 	}
 
+	// Extra phone fallbacks for records where the Zoho contact itself is blank.
+	salesOrderPhones, err := r.zoho.FetchSalesOrderPhoneRecords()
+	if err != nil {
+		log.Printf("WARNING: could not fetch sales order phone records: %v", err)
+	}
+	deliveryPhones, err := r.zoho.FetchDeliveryPhoneRecords()
+	if err != nil {
+		log.Printf("WARNING: could not fetch delivery phone records: %v", err)
+	}
+	phoneByCustomer := phonesByCustomer(orders, salesOrderPhones, deliveryPhones)
+	emailByCustomer := emailsByCustomer(orders)
+
 	productByID := make(map[string]zoho.Product, len(products))
 	productByName := make(map[string]zoho.Product, len(products))
 	for _, p := range products {
@@ -98,6 +110,7 @@ func (r *Runner) Run() (*SyncSummary, error) {
 			productByName[normalizeProductName(p.Name)] = p
 		}
 	}
+	productSales := buildProductSalesMetrics(orders, productByID, productByName)
 
 	latestOrderByCustomer := latestOrdersByCustomer(orders)
 	purchaseProfiles := buildPurchaseProfiles(orders, productByID, productByName)
@@ -120,11 +133,12 @@ func (r *Runner) Run() (*SyncSummary, error) {
 		}
 	}
 
-	productRecordIDs, productsUpserted, productsSkipped, productErrors := r.syncProductCatalog(products)
+	productRecordIDs, productsUpserted, productsSkipped, productErrors := r.syncProductCatalog(products, productSales)
 
 	// 5. Upsert each customer signal into Attio.
 	// Track status transitions and stock signals to drive list enrollment + notes.
 	var upsertErrors, skipped, upserted int
+	customerRecordIDs := make(map[string]string, len(customerSignals))
 	for _, sig := range customerSignals {
 		latestOrder := latestOrderByCustomer[sig.ZohoCustomerID]
 
@@ -141,19 +155,19 @@ func (r *Runner) Run() (*SyncSummary, error) {
 		// Resolve contact details (phone, email) from Zoho contacts.
 		ct := contactByID[sig.ZohoCustomerID]
 		customerName := firstNonBlank(sig.ContactName, ct.Name, latestOrder.ContactName, "Zoho customer "+sig.ZohoCustomerID)
-		customerEmail := firstNonBlank(ct.Email, latestOrder.CustomerEmail)
-		customerPhone := firstNonBlank(ct.Phone, latestOrder.CustomerPhone)
+		customerEmail := firstNonBlank(ct.Email, emailByCustomer[sig.ZohoCustomerID])
+		customerPhone := firstNonBlank(ct.Phone, phoneByCustomer[sig.ZohoCustomerID])
 		lastProductName, lastProduct, hasLastProduct := resolveLastProduct(sig.LastProductBought, latestOrder, productByID, productByName)
+		profile, hasProfile := purchaseProfiles[sig.ZohoCustomerID]
 
 		// Add a timestamp so Attio workflows can filter on recency.
 		data := map[string]interface{}{
 			"zoho_customer_id":         sig.ZohoCustomerID,
 			"name":                     customerName,
-			"phone":                    customerPhone,
-			"email":                    customerEmail,
 			"last_purchase_date":       sig.LastPurchaseDate.Format("2006-01-02"),
 			"days_since_last_purchase": sig.DaysSinceLastPurch,
 			"purchase_count":           sig.PurchaseCount,
+			"invoice_count":            sig.PurchaseCount,
 			"total_spent":              roundCurrency(sig.TotalSpent),
 			"average_order_value":      roundCurrency(sig.AverageOrderValue),
 			"customer_status":          sig.CustomerStatus,
@@ -161,8 +175,17 @@ func (r *Runner) Run() (*SyncSummary, error) {
 			"last_stock_signal":        lastStockSignal,
 			"last_signal_at":           time.Now().Format(time.RFC3339),
 		}
+		if customerPhone != "" {
+			data["phone"] = customerPhone
+		}
+		if customerEmail != "" {
+			data["email"] = customerEmail
+		}
 		if hasLastProduct {
 			data["last_product_zoho_id"] = lastProduct.ID
+		}
+		if hasProfile {
+			addCustomerProductProfileData(data, profile)
 		}
 
 		// Delta check: skip if nothing material changed.
@@ -180,7 +203,7 @@ func (r *Runner) Run() (*SyncSummary, error) {
 		productLinkComplete := true
 		if hasLastProduct {
 			productLinkComplete = false
-			productRecordID, err := r.ensureProductRecordID(lastProduct, productRecordIDs)
+			productRecordID, err := r.ensureProductRecordID(lastProduct, productRecordIDs, productSales)
 			if err != nil {
 				log.Printf("WARNING: could not upsert product %s (%s): %v", lastProduct.ID, lastProduct.Name, err)
 			}
@@ -199,6 +222,7 @@ func (r *Runner) Run() (*SyncSummary, error) {
 			upsertErrors++
 			continue
 		}
+		customerRecordIDs[sig.ZohoCustomerID] = recordID
 
 		// --- Workflow triggers via list enrollment + notes ---
 
@@ -278,6 +302,9 @@ func (r *Runner) Run() (*SyncSummary, error) {
 		upserted++
 	}
 
+	purchasesUpserted, purchasesSkipped, purchaseErrors := r.syncCustomerPurchases(orders, productByID, productByName, customerRecordIDs, productRecordIDs, productSales)
+	log.Printf("Customer purchase sync: %d upserted, %d unchanged, %d errors", purchasesUpserted, purchasesSkipped, purchaseErrors)
+
 	// 6. Update sync timestamp.
 	if err := r.store.SetLastSyncTime(time.Now()); err != nil {
 		log.Printf("ERROR persisting sync time: %v", err)
@@ -317,7 +344,7 @@ func (r *Runner) Run() (*SyncSummary, error) {
 	return summary, nil
 }
 
-func (r *Runner) syncProductCatalog(products []zoho.Product) (map[string]string, int, int, int) {
+func (r *Runner) syncProductCatalog(products []zoho.Product, productSales map[string]productSalesMetrics) (map[string]string, int, int, int) {
 	recordIDs := make(map[string]string)
 	var upserted, skipped, errors int
 
@@ -326,7 +353,7 @@ func (r *Runner) syncProductCatalog(products []zoho.Product) (map[string]string,
 			continue
 		}
 
-		data := productAttioData(p)
+		data := productAttioData(p, productSales[p.ID])
 		hash := hashData(data, productHashKeys())
 		prevHash, _ := r.store.GetRecordHash("product:" + p.ID)
 		if !r.forceFullSync && hash == prevHash {
@@ -356,7 +383,7 @@ func (r *Runner) syncProductCatalog(products []zoho.Product) (map[string]string,
 	return recordIDs, upserted, skipped, errors
 }
 
-func (r *Runner) ensureProductRecordID(product zoho.Product, recordIDs map[string]string) (string, error) {
+func (r *Runner) ensureProductRecordID(product zoho.Product, recordIDs map[string]string, productSales map[string]productSalesMetrics) (string, error) {
 	if product.ID == "" {
 		return "", nil
 	}
@@ -364,7 +391,7 @@ func (r *Runner) ensureProductRecordID(product zoho.Product, recordIDs map[strin
 		return recordID, nil
 	}
 
-	data := productAttioData(product)
+	data := productAttioData(product, productSales[product.ID])
 	recordID, err := r.attio.UpsertRecordReturningID("products", "zoho_product_id", data)
 	if err != nil {
 		return "", err
@@ -378,7 +405,128 @@ func (r *Runner) ensureProductRecordID(product zoho.Product, recordIDs map[strin
 	return recordID, nil
 }
 
-func productAttioData(p zoho.Product) map[string]interface{} {
+func (r *Runner) syncCustomerPurchases(orders []zoho.SalesOrder, productByID, productByName map[string]zoho.Product, customerRecordIDs, productRecordIDs map[string]string, productSales map[string]productSalesMetrics) (int, int, int) {
+	var upserted, skipped, errors int
+	for _, order := range orders {
+		customerRecordID := customerRecordIDs[order.ContactID]
+		if order.ContactID == "" || customerRecordID == "" {
+			continue
+		}
+		for lineIndex, item := range order.LineItems {
+			data, product, hasProduct := customerPurchaseAttioData(order, item, lineIndex, customerRecordID, "", productByID, productByName)
+			if hasProduct {
+				productRecordID, err := r.ensureProductRecordID(product, productRecordIDs, productSales)
+				if err != nil {
+					log.Printf("WARNING: could not upsert purchase product %s (%s): %v", product.ID, product.Name, err)
+				} else if productRecordID != "" {
+					data["product"] = []map[string]string{{
+						"target_object":    "products",
+						"target_record_id": productRecordID,
+					}}
+				}
+			}
+
+			lineID := fmt.Sprint(data["zoho_purchase_line_id"])
+			hash := hashData(data, customerPurchaseHashKeys())
+			prevHash, _ := r.store.GetRecordHash("customer_purchase:" + lineID)
+			if !r.forceFullSync && hash == prevHash {
+				skipped++
+				continue
+			}
+
+			if _, err := r.attio.UpsertRecordReturningID("customer_purchases", "zoho_purchase_line_id", data); err != nil {
+				log.Printf("ERROR upserting customer purchase %s: %v", lineID, err)
+				errors++
+				continue
+			}
+			if err := r.store.SetRecordHash("customer_purchase:"+lineID, hash); err != nil {
+				log.Printf("WARNING: could not persist customer purchase hash for %s: %v", lineID, err)
+			}
+			upserted++
+		}
+	}
+	return upserted, skipped, errors
+}
+
+func customerPurchaseAttioData(order zoho.SalesOrder, item zoho.LineItem, lineIndex int, customerRecordID string, productRecordID string, productByID, productByName map[string]zoho.Product) (map[string]interface{}, zoho.Product, bool) {
+	productName := resolvedLineItemName(item, productByID, productByName)
+	if productName == "" {
+		productName = firstNonBlank(item.ProductName, "Unknown product")
+	}
+	quantity := item.Quantity
+	if quantity <= 0 {
+		quantity = 1
+	}
+	lineRevenue := lineItemRevenue(item, order)
+	lineID := customerPurchaseLineID(order, item, lineIndex, productName)
+
+	data := map[string]interface{}{
+		"zoho_purchase_line_id": lineID,
+		"name":                  fmt.Sprintf("%s - %s", firstNonBlank(order.ContactName, order.ContactID), productName),
+		"zoho_invoice_id":       order.ID,
+		"zoho_customer_id":      order.ContactID,
+		"customer_name":         order.ContactName,
+		"product_name":          productName,
+		"quantity":              roundQuantity(quantity),
+		"line_revenue":          roundCurrency(lineRevenue),
+		"invoice_total":         roundCurrency(order.GrandTotal),
+		"purchase_line_index":   lineIndex + 1,
+	}
+	if !order.CreatedTime.IsZero() {
+		data["invoice_date"] = order.CreatedTime.Format("2006-01-02")
+	}
+	if item.ProductID != "" {
+		data["zoho_product_id"] = item.ProductID
+	}
+	data["product_category"] = inferCategory(productName)
+	if customerRecordID != "" {
+		data["customer"] = []map[string]string{{
+			"target_object":    "customers",
+			"target_record_id": customerRecordID,
+		}}
+	}
+	if productRecordID != "" {
+		data["product"] = []map[string]string{{
+			"target_object":    "products",
+			"target_record_id": productRecordID,
+		}}
+	}
+
+	if item.ProductID != "" {
+		if product, ok := productByID[item.ProductID]; ok {
+			return data, product, true
+		}
+		return data, zoho.Product{ID: item.ProductID, Name: productName}, true
+	}
+	if product, ok := productByName[normalizeProductName(productName)]; ok {
+		data["zoho_product_id"] = product.ID
+		return data, product, true
+	}
+	return data, zoho.Product{}, false
+}
+
+func customerPurchaseHashKeys() []string {
+	return []string{
+		"zoho_purchase_line_id", "name", "zoho_invoice_id", "invoice_date",
+		"zoho_customer_id", "customer_name", "zoho_product_id", "product_name",
+		"product_category", "quantity", "line_revenue", "invoice_total",
+		"purchase_line_index", "customer", "product",
+	}
+}
+
+func customerPurchaseLineID(order zoho.SalesOrder, item zoho.LineItem, lineIndex int, productName string) string {
+	orderID := firstNonBlank(order.ID, order.ContactID+":"+order.CreatedTime.Format("2006-01-02"))
+	productKey := firstNonBlank(item.ProductID, normalizeProductName(productName))
+	return fmt.Sprintf("%s:%03d:%s", orderID, lineIndex+1, productKey)
+}
+
+type productSalesMetrics struct {
+	UnitsSold  float64
+	SalesCount int
+	Revenue    float64
+}
+
+func productAttioData(p zoho.Product, sales productSalesMetrics) map[string]interface{} {
 	name := firstNonBlank(p.Name, "Zoho product "+p.ID)
 	stock := maxInt(p.QtyInStock, 0)
 	price := roundCurrency(p.Rate)
@@ -401,6 +549,9 @@ func productAttioData(p zoho.Product) map[string]interface{} {
 		"stock":              stock,
 		"stock_2":            stock,
 		"stock_on_hand":      stock,
+		"units_sold":         roundQuantity(sales.UnitsSold),
+		"sales_count":        sales.SalesCount,
+		"sales_revenue":      roundCurrency(sales.Revenue),
 	}
 }
 
@@ -409,7 +560,79 @@ func productHashKeys() []string {
 		"zoho_product_id", "name", "title", "model", "category", "brand",
 		"imei_serial_number", "sku", "status", "rate", "price", "price_4",
 		"stock", "stock_2", "stock_on_hand",
+		"units_sold", "sales_count", "sales_revenue",
 	}
+}
+
+func buildProductSalesMetrics(orders []zoho.SalesOrder, productByID, productByName map[string]zoho.Product) map[string]productSalesMetrics {
+	type accumulator struct {
+		productSalesMetrics
+		orderIDs map[string]struct{}
+	}
+
+	metrics := make(map[string]*accumulator)
+	for _, order := range orders {
+		seenInOrder := make(map[string]struct{})
+		for _, item := range order.LineItems {
+			productID := salesMetricProductID(item, productByID, productByName)
+			if productID == "" {
+				continue
+			}
+			acc, ok := metrics[productID]
+			if !ok {
+				acc = &accumulator{orderIDs: make(map[string]struct{})}
+				metrics[productID] = acc
+			}
+
+			quantity := item.Quantity
+			if quantity <= 0 {
+				quantity = 1
+			}
+			acc.UnitsSold += quantity
+			acc.Revenue += lineItemRevenue(item, order)
+			if _, ok := seenInOrder[productID]; !ok {
+				acc.orderIDs[orderMetricID(order)] = struct{}{}
+				seenInOrder[productID] = struct{}{}
+			}
+		}
+	}
+
+	result := make(map[string]productSalesMetrics, len(metrics))
+	for productID, acc := range metrics {
+		acc.SalesCount = len(acc.orderIDs)
+		result[productID] = acc.productSalesMetrics
+	}
+	return result
+}
+
+func salesMetricProductID(item zoho.LineItem, productByID, productByName map[string]zoho.Product) string {
+	if item.ProductID != "" {
+		if product, ok := productByID[item.ProductID]; ok {
+			return product.ID
+		}
+		return item.ProductID
+	}
+	if product, ok := productByName[normalizeProductName(item.ProductName)]; ok {
+		return product.ID
+	}
+	return ""
+}
+
+func lineItemRevenue(item zoho.LineItem, order zoho.SalesOrder) float64 {
+	if item.TotalPrice > 0 {
+		return item.TotalPrice
+	}
+	if len(order.LineItems) == 1 {
+		return order.GrandTotal
+	}
+	return 0
+}
+
+func orderMetricID(order zoho.SalesOrder) string {
+	if order.ID != "" {
+		return order.ID
+	}
+	return fmt.Sprintf("%s:%s:%.2f", order.ContactID, order.CreatedTime.Format(time.RFC3339), order.GrandTotal)
 }
 
 // hashRecord produces a stable hash of the record values so we can
@@ -419,9 +642,10 @@ func hashRecord(data map[string]interface{}) string {
 	return hashData(data, []string{
 		"zoho_customer_id", "name", "phone", "email",
 		"last_purchase_date", "days_since_last_purchase",
-		"purchase_count", "total_spent", "average_order_value",
+		"purchase_count", "invoice_count", "total_spent", "average_order_value",
 		"customer_status", "last_product_bought", "last_product_zoho_id",
-		"last_stock_signal",
+		"last_stock_signal", "product_line_item_count", "distinct_products_bought",
+		"units_bought", "all_products_bought", "top_products_bought", "recent_products_bought",
 	})
 }
 
@@ -452,6 +676,52 @@ func latestOrdersByCustomer(orders []zoho.SalesOrder) map[string]zoho.SalesOrder
 	return latest
 }
 
+type contactDetailCandidate struct {
+	value     string
+	createdAt time.Time
+}
+
+func phonesByCustomer(orders []zoho.SalesOrder, recordGroups ...[]zoho.PhoneRecord) map[string]string {
+	candidates := make(map[string]contactDetailCandidate)
+	for _, order := range orders {
+		putNewestContactDetail(candidates, order.ContactID, order.CustomerPhone, order.CreatedTime)
+	}
+	for _, records := range recordGroups {
+		for _, record := range records {
+			putNewestContactDetail(candidates, record.CustomerID, record.Phone, record.CreatedAt)
+		}
+	}
+	return contactDetailValues(candidates)
+}
+
+func emailsByCustomer(orders []zoho.SalesOrder) map[string]string {
+	candidates := make(map[string]contactDetailCandidate)
+	for _, order := range orders {
+		putNewestContactDetail(candidates, order.ContactID, order.CustomerEmail, order.CreatedTime)
+	}
+	return contactDetailValues(candidates)
+}
+
+func putNewestContactDetail(candidates map[string]contactDetailCandidate, customerID, value string, createdAt time.Time) {
+	customerID = strings.TrimSpace(customerID)
+	value = strings.TrimSpace(value)
+	if customerID == "" || value == "" {
+		return
+	}
+	current, ok := candidates[customerID]
+	if !ok || current.createdAt.IsZero() || createdAt.After(current.createdAt) {
+		candidates[customerID] = contactDetailCandidate{value: value, createdAt: createdAt}
+	}
+}
+
+func contactDetailValues(candidates map[string]contactDetailCandidate) map[string]string {
+	values := make(map[string]string, len(candidates))
+	for customerID, candidate := range candidates {
+		values[customerID] = candidate.value
+	}
+	return values
+}
+
 func resolveLastProduct(name string, order zoho.SalesOrder, productByID, productByName map[string]zoho.Product) (string, zoho.Product, bool) {
 	if len(order.LineItems) == 0 {
 		return name, zoho.Product{}, false
@@ -476,10 +746,14 @@ func resolveLastProduct(name string, order zoho.SalesOrder, productByID, product
 type purchaseProfile struct {
 	CustomerID          string
 	OrderCount          int
+	ProductLineItems    int
+	DistinctProducts    int
+	UnitsBought         float64
 	TotalSpent          float64
 	AverageOrderValue   float64
 	LastPurchaseDate    time.Time
 	LastProductName     string
+	AllProducts         []string
 	TopProducts         []productPurchase
 	RecentPurchases     []recentPurchase
 	MissingProductCount int
@@ -537,6 +811,12 @@ func buildPurchaseProfiles(orders []zoho.SalesOrder, productByID, productByName 
 				acc.profile.MissingProductCount++
 				continue
 			}
+			quantity := li.Quantity
+			if quantity <= 0 {
+				quantity = 1
+			}
+			acc.profile.ProductLineItems++
+			acc.profile.UnitsBought += quantity
 
 			key := firstNonBlank(li.ProductID, normalizeProductName(name))
 			stat, ok := acc.products[key]
@@ -545,7 +825,7 @@ func buildPurchaseProfiles(orders []zoho.SalesOrder, productByID, productByName 
 				acc.products[key] = stat
 			}
 			stat.Orders++
-			stat.Quantity += li.Quantity
+			stat.Quantity += quantity
 			lineSpend := li.TotalPrice
 			if lineSpend == 0 && len(order.LineItems) == 1 {
 				lineSpend = order.GrandTotal
@@ -565,15 +845,24 @@ func buildPurchaseProfiles(orders []zoho.SalesOrder, productByID, productByName 
 			acc.profile.AverageOrderValue = acc.profile.TotalSpent / float64(acc.profile.OrderCount)
 		}
 
+		var products []productPurchase
 		for _, stat := range acc.products {
-			acc.profile.TopProducts = append(acc.profile.TopProducts, *stat)
+			products = append(products, *stat)
 		}
-		sort.Slice(acc.profile.TopProducts, func(i, j int) bool {
-			if acc.profile.TopProducts[i].Spend == acc.profile.TopProducts[j].Spend {
-				return acc.profile.TopProducts[i].Quantity > acc.profile.TopProducts[j].Quantity
+		sort.Slice(products, func(i, j int) bool {
+			if products[i].Spend == products[j].Spend {
+				if products[i].Quantity == products[j].Quantity {
+					return products[i].Name < products[j].Name
+				}
+				return products[i].Quantity > products[j].Quantity
 			}
-			return acc.profile.TopProducts[i].Spend > acc.profile.TopProducts[j].Spend
+			return products[i].Spend > products[j].Spend
 		})
+		acc.profile.DistinctProducts = len(products)
+		for _, product := range products {
+			acc.profile.AllProducts = append(acc.profile.AllProducts, product.Name)
+		}
+		acc.profile.TopProducts = products
 		if len(acc.profile.TopProducts) > 5 {
 			acc.profile.TopProducts = acc.profile.TopProducts[:5]
 		}
@@ -591,11 +880,67 @@ func buildPurchaseProfiles(orders []zoho.SalesOrder, productByID, productByName 
 	return profiles
 }
 
+func addCustomerProductProfileData(data map[string]interface{}, profile purchaseProfile) {
+	data["product_line_item_count"] = profile.ProductLineItems
+	data["distinct_products_bought"] = profile.DistinctProducts
+	data["units_bought"] = roundQuantity(profile.UnitsBought)
+	data["all_products_bought"] = joinLimited(profile.AllProducts, 2000)
+	data["top_products_bought"] = joinLimited(formatProductPurchases(profile.TopProducts), 1200)
+	data["recent_products_bought"] = joinLimited(formatRecentPurchases(profile.RecentPurchases), 1200)
+}
+
+func formatProductPurchases(products []productPurchase) []string {
+	values := make([]string, 0, len(products))
+	for _, product := range products {
+		if product.Name == "" {
+			continue
+		}
+		values = append(values, fmt.Sprintf("%s (qty %.0f, KES %.2f)", product.Name, product.Quantity, roundCurrency(product.Spend)))
+	}
+	return values
+}
+
+func formatRecentPurchases(purchases []recentPurchase) []string {
+	values := make([]string, 0, len(purchases))
+	for _, purchase := range purchases {
+		if len(purchase.Products) == 0 {
+			continue
+		}
+		values = append(values, fmt.Sprintf("%s: %s", purchase.Date.Format("2006-01-02"), strings.Join(purchase.Products, ", ")))
+	}
+	return values
+}
+
+func joinLimited(values []string, limit int) string {
+	var b strings.Builder
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		next := value
+		if b.Len() > 0 {
+			next = ", " + next
+		}
+		if b.Len()+len(next) > limit {
+			if b.Len() == 0 && limit > 0 {
+				return next[:limit]
+			}
+			break
+		}
+		b.WriteString(next)
+	}
+	return b.String()
+}
+
 func formatPurchaseProfileNote(profile purchaseProfile) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Purchase profile from Zoho Books\n\n")
 	fmt.Fprintf(&b, "Summary\n")
 	fmt.Fprintf(&b, "- Paid orders: %d\n", profile.OrderCount)
+	fmt.Fprintf(&b, "- Product line items: %d\n", profile.ProductLineItems)
+	fmt.Fprintf(&b, "- Distinct products: %d\n", profile.DistinctProducts)
+	fmt.Fprintf(&b, "- Units bought: %.0f\n", profile.UnitsBought)
 	fmt.Fprintf(&b, "- Lifetime spend: KES %.2f\n", roundCurrency(profile.TotalSpent))
 	fmt.Fprintf(&b, "- Average order value: KES %.2f\n", roundCurrency(profile.AverageOrderValue))
 	if !profile.LastPurchaseDate.IsZero() {
@@ -660,6 +1005,10 @@ func normalizeProductName(name string) string {
 }
 
 func roundCurrency(value float64) float64 {
+	return math.Round(value*100) / 100
+}
+
+func roundQuantity(value float64) float64 {
 	return math.Round(value*100) / 100
 }
 

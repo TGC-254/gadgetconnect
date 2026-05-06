@@ -145,6 +145,65 @@ func (c *Client) FindRecordByAttribute(objectSlug, attr, value string) (map[stri
 	return result.Data[0], nil
 }
 
+// UpdateRecord updates a record by its Attio record ID.
+func (c *Client) UpdateRecord(objectSlug, recordID string, data map[string]interface{}) error {
+	if objectSlug == "" || recordID == "" {
+		return fmt.Errorf("attio update requires object slug and record id")
+	}
+	if len(data) == 0 {
+		return nil
+	}
+
+	payload := map[string]interface{}{
+		"data": map[string]interface{}{
+			"values": data,
+		},
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshalling update payload: %w", err)
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
+		<-c.throttle
+
+		reqURL := apiBase + "/objects/" + url.PathEscape(objectSlug) + "/records/" + url.PathEscape(recordID)
+		req, err := http.NewRequest(http.MethodPatch, reqURL, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("attio update request: %w", err)
+			sleepBeforeRetry(attempt)
+			continue
+		}
+
+		respBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if isRetryableStatus(resp.StatusCode) {
+			lastErr = fmt.Errorf("attio update %d: %s", resp.StatusCode, string(respBody))
+			sleepBeforeRetryResponse(resp, attempt)
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			lastErr = fmt.Errorf("attio update %d: %s", resp.StatusCode, string(respBody))
+			c.failLog.Printf("FAILED update object=%s record=%s error=%v", objectSlug, recordID, lastErr)
+			return lastErr
+		}
+		return nil
+	}
+
+	c.failLog.Printf("FAILED update object=%s record=%s error=%v (after retries)", objectSlug, recordID, lastErr)
+	return fmt.Errorf("attio update failed after retries: %w", lastErr)
+}
+
 // AddRecordToList adds a record (by its Attio record ID) to a list.
 // This gives pipeline visibility in the Attio UI.
 func (c *Client) AddRecordToList(listSlug, parentObject, recordID string, entryData map[string]interface{}) error {

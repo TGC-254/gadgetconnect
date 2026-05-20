@@ -34,6 +34,11 @@ TWILIO_ACCOUNT_SID=
 TWILIO_AUTH_TOKEN=
 TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
 TWILIO_WEBHOOK_AUTH_TOKEN=
+VAPI_API_KEY=
+VAPI_WEBHOOK_SECRET=
+VAPI_ASSISTANT_ID=
+VAPI_PHONE_NUMBER_ID=
+VAPI_CUSTOMER_JOIN_TIMEOUT_SECONDS=60
 ATTIO_CUSTOMER_ACTION_OBJECT=customers
 ZOHO_CLIENT_ID=...
 ZOHO_CLIENT_SECRET=...
@@ -144,6 +149,10 @@ POST https://YOUR_RAILWAY_DOMAIN/webhooks/twilio/whatsapp
 ```
 
 The backend validates `X-Twilio-Signature` when `TWILIO_WEBHOOK_AUTH_TOKEN` or `TWILIO_AUTH_TOKEN` is set, classifies the reply intent, updates Attio, and creates a WhatsApp reply note.
+
+## Vapi Web Call Testing
+
+When `VAPI_API_KEY` is set but `VAPI_PHONE_NUMBER_ID` is blank, `/voice/calls/enqueue` creates a Vapi web call and returns a `web_call_url`. The backend sends `customerJoinTimeoutSeconds` in `assistantOverrides`; it defaults to `60` seconds and can be tuned with `VAPI_CUSTOMER_JOIN_TIMEOUT_SECONDS`.
 
 ## Local Development
 

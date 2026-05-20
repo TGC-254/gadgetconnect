@@ -69,14 +69,15 @@ func main() {
 
 	runner := sync.NewRunner(zohoClient, attioClient, store, cfg.lowStockThreshold, cfg.forceFullSync, 0)
 	server := web.NewServer(runner, store, attioClient, twilioClient, zohoClient, web.Config{
-		AdminToken:             cfg.webAdminToken,
-		AttioWebhookToken:      cfg.attioWebhookToken,
-		CustomerActionObject:   cfg.customerActionObject,
-		TwilioWebhookAuthToken: cfg.twilioWebhookAuthToken,
-		VapiAPIKey:             cfg.vapiAPIKey,
-		VapiWebhookSecret:      cfg.vapiWebhookSecret,
-		VapiAssistantID:        cfg.vapiAssistantID,
-		VapiPhoneNumberID:      cfg.vapiPhoneNumberID,
+		AdminToken:                     cfg.webAdminToken,
+		AttioWebhookToken:              cfg.attioWebhookToken,
+		CustomerActionObject:           cfg.customerActionObject,
+		TwilioWebhookAuthToken:         cfg.twilioWebhookAuthToken,
+		VapiAPIKey:                     cfg.vapiAPIKey,
+		VapiWebhookSecret:              cfg.vapiWebhookSecret,
+		VapiAssistantID:                cfg.vapiAssistantID,
+		VapiPhoneNumberID:              cfg.vapiPhoneNumberID,
+		VapiCustomerJoinTimeoutSeconds: cfg.vapiCustomerJoinTimeoutSeconds,
 	})
 
 	httpServer := &http.Server{
@@ -92,52 +93,54 @@ func main() {
 }
 
 type config struct {
-	httpAddr                  string
-	zohoClientID              string
-	zohoClientSecret          string
-	zohoRefreshToken          string
-	zohoOrgID                 string
-	attioAPIKey               string
-	lowStockThreshold         int
-	forceFullSync             bool
-	databaseURL               string
-	stateDBPath               string
-	webAdminToken    string
-	attioWebhookToken string
-	twilioAccountSID  string
-	twilioAuthToken           string
-	twilioWhatsAppFrom        string
-	twilioWebhookAuthToken    string
-	customerActionObject      string
-	vapiAPIKey                string
-	vapiWebhookSecret         string
-	vapiAssistantID           string
-	vapiPhoneNumberID         string
+	httpAddr                       string
+	zohoClientID                   string
+	zohoClientSecret               string
+	zohoRefreshToken               string
+	zohoOrgID                      string
+	attioAPIKey                    string
+	lowStockThreshold              int
+	forceFullSync                  bool
+	databaseURL                    string
+	stateDBPath                    string
+	webAdminToken                  string
+	attioWebhookToken              string
+	twilioAccountSID               string
+	twilioAuthToken                string
+	twilioWhatsAppFrom             string
+	twilioWebhookAuthToken         string
+	customerActionObject           string
+	vapiAPIKey                     string
+	vapiWebhookSecret              string
+	vapiAssistantID                string
+	vapiPhoneNumberID              string
+	vapiCustomerJoinTimeoutSeconds int
 }
 
 func loadConfig() config {
 	return config{
-		httpAddr:                  envHTTPAddr(),
-		zohoClientID:              requireEnv("ZOHO_CLIENT_ID"),
-		zohoClientSecret:          requireEnv("ZOHO_CLIENT_SECRET"),
-		zohoRefreshToken:          requireEnv("ZOHO_REFRESH_TOKEN"),
-		zohoOrgID:                 os.Getenv("ZOHO_ORG_ID"),
-		attioAPIKey:               requireEnv("ATTIO_API_KEY"),
-		lowStockThreshold:         envInt("LOW_STOCK_THRESHOLD", 10),
-		forceFullSync:             envBool("FORCE_FULL_SYNC", false),
-		databaseURL:               os.Getenv("DATABASE_URL"),
-		stateDBPath:               envDefault("STATE_DB_PATH", "./sync_state.db"),
-		webAdminToken:     os.Getenv("WEB_ADMIN_TOKEN"),
-		attioWebhookToken: os.Getenv("ATTIO_WEBHOOK_TOKEN"),
-		twilioAccountSID:  os.Getenv("TWILIO_ACCOUNT_SID"),
-		twilioAuthToken:           os.Getenv("TWILIO_AUTH_TOKEN"),
-		twilioWhatsAppFrom:        os.Getenv("TWILIO_WHATSAPP_FROM"),
-		twilioWebhookAuthToken:    envDefault("TWILIO_WEBHOOK_AUTH_TOKEN", os.Getenv("TWILIO_AUTH_TOKEN")),
-		customerActionObject:      envDefault("ATTIO_CUSTOMER_ACTION_OBJECT", "customers"),
-		vapiAPIKey:                os.Getenv("VAPI_API_KEY"),
-		vapiWebhookSecret:         os.Getenv("VAPI_WEBHOOK_SECRET"),
-		vapiAssistantID:           os.Getenv("VAPI_ASSISTANT_ID"),
-		vapiPhoneNumberID:         os.Getenv("VAPI_PHONE_NUMBER_ID"),
+		httpAddr:                       envHTTPAddr(),
+		zohoClientID:                   requireEnv("ZOHO_CLIENT_ID"),
+		zohoClientSecret:               requireEnv("ZOHO_CLIENT_SECRET"),
+		zohoRefreshToken:               requireEnv("ZOHO_REFRESH_TOKEN"),
+		zohoOrgID:                      os.Getenv("ZOHO_ORG_ID"),
+		attioAPIKey:                    requireEnv("ATTIO_API_KEY"),
+		lowStockThreshold:              envInt("LOW_STOCK_THRESHOLD", 10),
+		forceFullSync:                  envBool("FORCE_FULL_SYNC", false),
+		databaseURL:                    os.Getenv("DATABASE_URL"),
+		stateDBPath:                    envDefault("STATE_DB_PATH", "./sync_state.db"),
+		webAdminToken:                  os.Getenv("WEB_ADMIN_TOKEN"),
+		attioWebhookToken:              os.Getenv("ATTIO_WEBHOOK_TOKEN"),
+		twilioAccountSID:               os.Getenv("TWILIO_ACCOUNT_SID"),
+		twilioAuthToken:                os.Getenv("TWILIO_AUTH_TOKEN"),
+		twilioWhatsAppFrom:             os.Getenv("TWILIO_WHATSAPP_FROM"),
+		twilioWebhookAuthToken:         envDefault("TWILIO_WEBHOOK_AUTH_TOKEN", os.Getenv("TWILIO_AUTH_TOKEN")),
+		customerActionObject:           envDefault("ATTIO_CUSTOMER_ACTION_OBJECT", "customers"),
+		vapiAPIKey:                     os.Getenv("VAPI_API_KEY"),
+		vapiWebhookSecret:              os.Getenv("VAPI_WEBHOOK_SECRET"),
+		vapiAssistantID:                os.Getenv("VAPI_ASSISTANT_ID"),
+		vapiPhoneNumberID:              os.Getenv("VAPI_PHONE_NUMBER_ID"),
+		vapiCustomerJoinTimeoutSeconds: envInt("VAPI_CUSTOMER_JOIN_TIMEOUT_SECONDS", 60),
 	}
 }
 

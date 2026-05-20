@@ -43,8 +43,8 @@ type vapiEventMessage struct {
 }
 
 type vapiCall struct {
-	ID                string              `json:"id"`
-	Customer          vapiCustomer        `json:"customer"`
+	ID                 string                 `json:"id"`
+	Customer           vapiCustomer           `json:"customer"`
 	AssistantOverrides vapiAssistantOverrides `json:"assistantOverrides"`
 }
 
@@ -107,7 +107,7 @@ type enqueueCallRequest struct {
 //   - phone_call — both VAPI_API_KEY and VAPI_PHONE_NUMBER_ID set: real
 //     outbound PSTN call, same flow as above.
 //
-//	POST /voice/calls/enqueue
+//     POST /voice/calls/enqueue
 func (s *Server) handleVoiceEnqueue(c *gin.Context) {
 	if !s.authorizeAdmin(c) {
 		return
@@ -178,13 +178,13 @@ func (s *Server) handleVoiceEnqueue(c *gin.Context) {
 		}
 		log.Printf("Vapi web call created: id=%s url=%s name=%s", callID, webCallURL, name)
 		c.JSON(http.StatusAccepted, gin.H{
-			"mode":         "web_call",
-			"call_id":      callID,
-			"web_call_url": webCallURL,
-			"name":         name,
-			"phone":        phone,
+			"mode":          "web_call",
+			"call_id":       callID,
+			"web_call_url":  webCallURL,
+			"name":          name,
+			"phone":         phone,
 			"customer_vars": vars,
-			"instructions": "Open web_call_url in a browser to answer the call. Customer context is pre-loaded in the assistant.",
+			"instructions":  "Open web_call_url in a browser to answer the call. Customer context is pre-loaded in the assistant.",
 		})
 		return
 	}
@@ -241,11 +241,11 @@ func (s *Server) simulateCall(ctx context.Context, phone, zohoID, name string, r
 	}
 
 	result := map[string]interface{}{
-		"mode":              "simulate",
-		"name":              name,
-		"phone":             phone,
-		"customer_context":  ctx2,
-		"recommendation":    rec2,
+		"mode":               "simulate",
+		"name":               name,
+		"phone":              phone,
+		"customer_context":   ctx2,
+		"recommendation":     rec2,
 		"attio_note_written": attioNoteErr == "",
 	}
 	if attioNoteErr != "" {
@@ -310,11 +310,13 @@ func (s *Server) createVapiWebCall(ctx context.Context, vars map[string]interfac
 	if s.config.VapiAssistantID != "" {
 		payload["assistantId"] = s.config.VapiAssistantID
 	}
-	if len(vars) > 0 {
-		payload["assistantOverrides"] = map[string]interface{}{
-			"variableValues": vars,
-		}
+	assistantOverrides := map[string]interface{}{
+		"customerJoinTimeoutSeconds": s.config.VapiCustomerJoinTimeoutSeconds,
 	}
+	if len(vars) > 0 {
+		assistantOverrides["variableValues"] = vars
+	}
+	payload["assistantOverrides"] = assistantOverrides
 
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -560,6 +562,9 @@ func (s *Server) handleCallEnded(msg vapiEventMessage) {
 	phone := msg.Call.Customer.Number
 	vars := msg.Call.AssistantOverrides.VariableValues
 
+	// Log the ended reason immediately for debugging.
+	log.Printf("Call ended: call_id=%s reason=%s duration=~19s", msg.Call.ID, msg.EndedReason)
+
 	// Web calls never have a customer phone number. Fall back to identifiers
 	// that were injected into variableValues when the call was created.
 	if phone == "" {
@@ -731,12 +736,12 @@ func (s *Server) toolCustomerContext(ctx context.Context, phone string, args map
 	}
 
 	out, _ := json.Marshal(map[string]interface{}{
-		"found":                    true,
-		"record_id":                attioRecordID(rec),
-		"name":                     name,
-		"phone":                    phone,
-		"email":                    email,
-		"status":                   status,
+		"found":     true,
+		"record_id": attioRecordID(rec),
+		"name":      name,
+		"phone":     phone,
+		"email":     email,
+		"status":    status,
 		// Purchase summary — the key data for upsell conversations
 		"last_product_bought":      lastProduct,
 		"last_product_stock":       lastProductStock,

@@ -30,10 +30,11 @@ type Config struct {
 	CustomerActionObject   string
 	TwilioWebhookAuthToken string
 	// Vapi voice integration
-	VapiAPIKey        string
-	VapiWebhookSecret string
-	VapiAssistantID   string
-	VapiPhoneNumberID string
+	VapiAPIKey                     string
+	VapiWebhookSecret              string
+	VapiAssistantID                string
+	VapiPhoneNumberID              string
+	VapiCustomerJoinTimeoutSeconds int
 }
 
 const dashboardCacheTTL = 2 * time.Minute
@@ -57,6 +58,12 @@ type Server struct {
 func NewServer(runner *syncsvc.Runner, store state.StateStore, attioClient *attio.Client, twilioClient *twilio.Client, zohoClient *zoho.Client, cfg Config) *Server {
 	if strings.TrimSpace(cfg.CustomerActionObject) == "" {
 		cfg.CustomerActionObject = "customers"
+	}
+	if cfg.VapiCustomerJoinTimeoutSeconds <= 0 {
+		cfg.VapiCustomerJoinTimeoutSeconds = 60
+	}
+	if cfg.VapiCustomerJoinTimeoutSeconds > 60 {
+		cfg.VapiCustomerJoinTimeoutSeconds = 60
 	}
 	return &Server{
 		runner: runner,

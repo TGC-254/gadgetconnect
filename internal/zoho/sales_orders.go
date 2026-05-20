@@ -10,14 +10,17 @@ import (
 )
 
 type SalesOrder struct {
-	ID            string
-	ContactID     string
-	ContactName   string
-	CustomerEmail string
-	CustomerPhone string
-	GrandTotal    float64
-	CreatedTime   time.Time
-	LineItems     []LineItem
+	ID              string
+	ContactID       string
+	ContactName     string
+	CustomerEmail   string
+	CustomerPhone   string
+	GrandTotal      float64
+	CreatedTime     time.Time
+	LineItems       []LineItem
+	SalespersonName string
+	ReferenceNumber string // SO reference number e.g. "SO-19401"
+	Notes           string // invoice-level notes (from detail endpoint only)
 }
 
 type LineItem struct {
@@ -50,7 +53,9 @@ type invoiceRaw struct {
 	LineItems                []lineItemRaw      `json:"line_items"`
 	ContactPersonsAssociated []contactPersonRaw `json:"contact_persons_associated"`
 	// The list endpoint includes item_name for single-item invoices.
-	ItemName string `json:"item_name"`
+	ItemName        string `json:"item_name"`
+	SalespersonName string `json:"salesperson_name"`
+	ReferenceNumber string `json:"reference_number"`
 }
 
 type lineItemRaw struct {
@@ -62,19 +67,31 @@ type lineItemRaw struct {
 
 type invoiceDetailResponse struct {
 	Invoice struct {
-		LineItems []lineItemRaw `json:"line_items"`
+		LineItems       []lineItemRaw `json:"line_items"`
+		SalespersonName string        `json:"salesperson_name"`
+		ReferenceNumber string        `json:"reference_number"`
+		Notes           string        `json:"notes"`
 	} `json:"invoice"`
 }
 
-// FetchSalesOrders fetches all paid invoices from Zoho Books.
-// Uses ONLY the list endpoint (fast). Line item details are fetched
-// separately via FetchInvoiceLineItems for specific invoices.
-func (c *Client) FetchSalesOrders() ([]SalesOrder, error) {
-	return c.fetchSalesOrders(url.Values{
+// FetchSalesOrders fetches paid invoices from Zoho Books.
+//
+// When since is non-zero (i.e. not the first run), only invoices with a date
+// on or after since minus a 30-day safety buffer are fetched. The buffer
+// catches backdated or late-recorded payments. On the first run (since.IsZero)
+// all paid invoices are fetched.
+func (c *Client) FetchSalesOrders(since time.Time) ([]SalesOrder, error) {
+	params := url.Values{
 		"status":      {"paid"},
 		"sort_column": {"date"},
 		"sort_order":  {"D"},
-	}, "invoices")
+	}
+	if !since.IsZero() {
+		cutoff := since.AddDate(0, 0, -30)
+		params.Set("date_start", cutoff.Format("2006-01-02"))
+		log.Printf("Incremental fetch: loading invoices from %s onwards", cutoff.Format("2006-01-02"))
+	}
+	return c.fetchSalesOrders(params, "invoices")
 }
 
 // FetchSalesOrdersForCustomer fetches paid invoices for a single Zoho customer.
@@ -140,12 +157,14 @@ func (c *Client) fetchSalesOrders(baseParams url.Values, label string) ([]SalesO
 	for _, inv := range allRaw {
 		email, phone := invoiceContactDetails(inv)
 		so := SalesOrder{
-			ID:            inv.InvoiceID,
-			ContactID:     inv.CustomerID,
-			ContactName:   inv.CustomerName,
-			CustomerEmail: email,
-			CustomerPhone: phone,
-			GrandTotal:    inv.Total,
+			ID:              inv.InvoiceID,
+			ContactID:       inv.CustomerID,
+			ContactName:     inv.CustomerName,
+			CustomerEmail:   email,
+			CustomerPhone:   phone,
+			GrandTotal:      inv.Total,
+			SalespersonName: inv.SalespersonName,
+			ReferenceNumber: inv.ReferenceNumber,
 		}
 		if t, err := time.Parse("2006-01-02", inv.Date); err == nil {
 			so.CreatedTime = t
@@ -163,7 +182,68 @@ func (c *Client) fetchSalesOrders(baseParams url.Values, label string) ([]SalesO
 		orders = append(orders, so)
 	}
 
+	// Zoho's list endpoint omits line_items for most invoices. Fetch the
+	// detail for every invoice that still has no line items so product
+	// profile data is populated correctly.
+	orders = c.enrichMissingLineItems(orders)
+
 	return orders, fetchErr
+}
+
+// enrichMissingLineItems fetches the full invoice detail for every order that
+// came back from the list endpoint without line items. It also captures notes,
+// salesperson, and reference number from the detail response.
+func (c *Client) enrichMissingLineItems(orders []SalesOrder) []SalesOrder {
+	var missing []int
+	for i, o := range orders {
+		if len(o.LineItems) == 0 && o.ID != "" {
+			missing = append(missing, i)
+		}
+	}
+	if len(missing) == 0 {
+		return orders
+	}
+
+	log.Printf("Fetching invoice details for %d invoices (line items + notes + salesperson)...", len(missing))
+	fetched := 0
+	for _, idx := range missing {
+		o := orders[idx]
+		body, err := c.Get("/invoices/"+o.ID, nil)
+		if err != nil {
+			if errors.Is(err, ErrDailyRateLimit) {
+				log.Printf("enrichMissingLineItems: daily rate limit hit after %d/%d detail fetches", fetched, len(missing))
+				break
+			}
+			log.Printf("enrichMissingLineItems: could not fetch invoice %s: %v", o.ID, err)
+			continue
+		}
+		var detail invoiceDetailResponse
+		if err := json.Unmarshal(body, &detail); err != nil {
+			log.Printf("enrichMissingLineItems: could not parse invoice %s: %v", o.ID, err)
+			continue
+		}
+
+		if len(detail.Invoice.LineItems) > 0 {
+			orders[idx].LineItems = convertLineItems(detail.Invoice.LineItems)
+		}
+		if detail.Invoice.Notes != "" {
+			orders[idx].Notes = detail.Invoice.Notes
+		}
+		// Backfill salesperson/reference from detail if list omitted them.
+		if orders[idx].SalespersonName == "" && detail.Invoice.SalespersonName != "" {
+			orders[idx].SalespersonName = detail.Invoice.SalespersonName
+		}
+		if orders[idx].ReferenceNumber == "" && detail.Invoice.ReferenceNumber != "" {
+			orders[idx].ReferenceNumber = detail.Invoice.ReferenceNumber
+		}
+
+		fetched++
+		if fetched%100 == 0 {
+			log.Printf("enrichMissingLineItems: fetched %d/%d", fetched, len(missing))
+		}
+	}
+	log.Printf("enrichMissingLineItems: enriched %d/%d invoices", fetched, len(missing))
+	return orders
 }
 
 func cloneValues(values url.Values) url.Values {

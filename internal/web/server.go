@@ -2,7 +2,6 @@ package web
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -10,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -21,34 +19,33 @@ import (
 	"gadgetconnect/internal/state"
 	syncsvc "gadgetconnect/internal/sync"
 	"gadgetconnect/internal/twilio"
-	"gadgetconnect/internal/whatsapp"
 	"gadgetconnect/internal/zoho"
 
 	"github.com/gin-gonic/gin"
 )
 
 type Config struct {
-	AdminToken               string
-	AttioWebhookToken        string
-	WhatsAppVerifyToken      string
-	DefaultTemplateName      string
-	DefaultTemplateLanguage  string
-	DefaultTemplateParamKeys []string
-	CustomerActionObject     string
-	TwilioWebhookAuthToken   string
+	AdminToken             string
+	AttioWebhookToken      string
+	CustomerActionObject   string
+	TwilioWebhookAuthToken string
+	// Vapi voice integration
+	VapiAPIKey        string
+	VapiWebhookSecret string
+	VapiAssistantID   string
+	VapiPhoneNumberID string
 }
 
 const dashboardCacheTTL = 2 * time.Minute
 const adminCookieName = "gadgetconnect_admin"
 
 type Server struct {
-	runner   *syncsvc.Runner
-	store    state.StateStore
-	attio    *attio.Client
-	whatsapp *whatsapp.Client
-	twilio   *twilio.Client
-	zoho     *zoho.Client
-	config   Config
+	runner *syncsvc.Runner
+	store  state.StateStore
+	attio  *attio.Client
+	twilio *twilio.Client
+	zoho   *zoho.Client
+	config Config
 
 	mu sync.Mutex
 
@@ -57,38 +54,17 @@ type Server struct {
 	cachedDashTime time.Time
 }
 
-type marketingContact struct {
-	Name              string   `json:"name"`
-	Phone             string   `json:"phone"`
-	Status            string   `json:"status,omitempty"`
-	ZohoCustomerID    string   `json:"zoho_customer_id,omitempty"`
-	LastProductBought string   `json:"last_product_bought,omitempty"`
-	NextBestOffer     string   `json:"next_best_offer,omitempty"`
-	TemplateName      string   `json:"template_name,omitempty"`
-	LanguageCode      string   `json:"language_code,omitempty"`
-	BodyParameters    []string `json:"body_parameters,omitempty"`
-	WhatsAppOptIn     string   `json:"whatsapp_opt_in,omitempty"`
-	DoNotContact      string   `json:"do_not_contact,omitempty"`
-}
-
-func NewServer(runner *syncsvc.Runner, store state.StateStore, attioClient *attio.Client, whatsappClient *whatsapp.Client, twilioClient *twilio.Client, zohoClient *zoho.Client, cfg Config) *Server {
-	if len(cfg.DefaultTemplateParamKeys) == 0 {
-		cfg.DefaultTemplateParamKeys = []string{"name"}
-	}
-	if strings.TrimSpace(cfg.DefaultTemplateLanguage) == "" {
-		cfg.DefaultTemplateLanguage = "en"
-	}
+func NewServer(runner *syncsvc.Runner, store state.StateStore, attioClient *attio.Client, twilioClient *twilio.Client, zohoClient *zoho.Client, cfg Config) *Server {
 	if strings.TrimSpace(cfg.CustomerActionObject) == "" {
 		cfg.CustomerActionObject = "customers"
 	}
 	return &Server{
-		runner:   runner,
-		store:    store,
-		attio:    attioClient,
-		whatsapp: whatsappClient,
-		twilio:   twilioClient,
-		zoho:     zohoClient,
-		config:   cfg,
+		runner: runner,
+		store:  store,
+		attio:  attioClient,
+		twilio: twilioClient,
+		zoho:   zohoClient,
+		config: cfg,
 	}
 }
 
@@ -104,12 +80,15 @@ func (s *Server) Routes() http.Handler {
 	router.GET("/api/status", s.handleStatus)
 	router.GET("/api/dashboard", s.handleDashboardAPI)
 	router.POST("/sync", s.handleStartSync)
-	router.GET("/webhooks/whatsapp", s.handleWhatsAppVerify)
-	router.POST("/webhooks/whatsapp", s.handleWhatsAppWebhook)
-	router.POST("/attio/whatsapp", s.handleAttioWhatsApp)
-	router.POST("/webhooks/attio/whatsapp", s.handleAttioWhatsApp)
 	router.POST("/customer-action-check", s.handleCustomerActionCheck)
 	router.POST("/webhooks/twilio/whatsapp", s.handleTwilioWhatsAppWebhook)
+	// Voice / Vapi integration
+	router.POST("/voice/calls/enqueue", s.handleVoiceEnqueue)
+	router.POST("/voice/calls/simulate", s.handleVoiceSimulate)
+	router.POST("/voice/vapi/webhook", s.handleVapiWebhook)
+	router.POST("/voice/tools/customer-context", s.handleVoiceToolCustomerContext)
+	router.POST("/voice/tools/save-customer-info", s.handleVoiceToolSaveCustomerInfo)
+	router.POST("/voice/tools/recommend-product", s.handleVoiceToolRecommendProduct)
 	return router
 }
 
@@ -275,86 +254,6 @@ func (s *Server) handleStartSync(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{"status": "started", "run_id": runID})
 }
 
-func (s *Server) handleWhatsAppVerify(c *gin.Context) {
-	mode := c.Query("hub.mode")
-	token := c.Query("hub.verify_token")
-	challenge := c.Query("hub.challenge")
-	if mode == "subscribe" && token != "" && token == s.config.WhatsAppVerifyToken {
-		c.String(http.StatusOK, challenge)
-		return
-	}
-	c.String(http.StatusForbidden, "verification failed")
-}
-
-func (s *Server) handleWhatsAppWebhook(c *gin.Context) {
-	body, _ := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
-	log.Printf("WhatsApp webhook received: %s", string(body))
-	c.JSON(http.StatusOK, gin.H{"status": "received"})
-}
-
-func (s *Server) handleAttioWhatsApp(c *gin.Context) {
-	if !s.authorizeAttioWebhook(c) {
-		return
-	}
-	if s.whatsapp == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "whatsapp client is not configured"})
-		return
-	}
-
-	var payload map[string]interface{}
-	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json: " + err.Error()})
-		return
-	}
-
-	contact := extractMarketingContact(payload, s.config)
-	if err := validateMarketingContact(contact); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	if blocked, reason := contactBlocked(contact); blocked {
-		_ = s.store.RecordWhatsAppMessage(whatsapp.NormalizePhone(contact.Phone), "", "skipped", "")
-		c.JSON(http.StatusOK, gin.H{"status": "skipped", "reason": reason})
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 45*time.Second)
-	defer cancel()
-
-	templateName := firstNonBlank(contact.TemplateName, s.config.DefaultTemplateName, templateForStatus(contact.Status))
-	languageCode := firstNonBlank(contact.LanguageCode, s.config.DefaultTemplateLanguage)
-	resp, err := s.whatsapp.SendTemplate(ctx, whatsapp.TemplateMessage{
-		To:             contact.Phone,
-		TemplateName:   templateName,
-		LanguageCode:   languageCode,
-		BodyParameters: contact.BodyParameters,
-	})
-	if err != nil {
-		log.Printf("whatsapp send failed: %v", err)
-		_ = s.store.RecordWhatsAppMessage(whatsapp.NormalizePhone(contact.Phone), templateName, "failed", "")
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-		return
-	}
-
-	messageID := ""
-	if len(resp.Messages) > 0 {
-		messageID = resp.Messages[0].ID
-	}
-	_ = s.store.RecordWhatsAppMessage(whatsapp.NormalizePhone(contact.Phone), templateName, "sent", messageID)
-	s.invalidateDashboardCache()
-	c.JSON(http.StatusOK, gin.H{
-		"status":     "sent",
-		"message_id": messageID,
-		"to":         whatsapp.NormalizePhone(contact.Phone),
-		"template":   templateName,
-	})
-}
-
 func (s *Server) startSync(triggeredBy string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -481,68 +380,6 @@ func safeRedirectPath(path string) string {
 	return path
 }
 
-func extractMarketingContact(payload map[string]interface{}, cfg Config) marketingContact {
-	contact := marketingContact{
-		Name:              lookupString(payload, "name", "customer_name", "full_name"),
-		Phone:             lookupString(payload, "whatsapp_number", "whatsapp", "phone", "phone_number", "mobile"),
-		Status:            lookupString(payload, "status", "customer_status", "campaign_status"),
-		ZohoCustomerID:    lookupString(payload, "zoho_customer_id", "customer_id"),
-		LastProductBought: lookupString(payload, "last_product_bought", "last_product", "product_name"),
-		NextBestOffer:     lookupString(payload, "next_best_offer", "offer"),
-		TemplateName:      lookupString(payload, "template_name", "whatsapp_template_name"),
-		LanguageCode:      lookupString(payload, "language_code", "template_language", "whatsapp_language"),
-		WhatsAppOptIn:     lookupString(payload, "whatsapp_opt_in", "whatsapp_optin", "opt_in"),
-		DoNotContact:      lookupString(payload, "do_not_contact", "dnc"),
-	}
-
-	if values := lookupStringSlice(payload, "body_parameters", "template_parameters", "template_params", "parameters"); len(values) > 0 {
-		contact.BodyParameters = values
-	} else {
-		for _, key := range cfg.DefaultTemplateParamKeys {
-			if value := lookupString(payload, key); value != "" {
-				contact.BodyParameters = append(contact.BodyParameters, value)
-			}
-		}
-	}
-	if len(contact.BodyParameters) == 0 && contact.Name != "" {
-		contact.BodyParameters = []string{contact.Name}
-	}
-	return contact
-}
-
-func validateMarketingContact(contact marketingContact) error {
-	if whatsapp.NormalizePhone(contact.Phone) == "" {
-		return errors.New("whatsapp number or phone is required")
-	}
-	if len(contact.BodyParameters) == 0 && strings.TrimSpace(contact.Name) == "" {
-		return errors.New("name is required when body_parameters are not provided")
-	}
-	return nil
-}
-
-func templateForStatus(status string) string {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "lapsed":
-		return "lapsed_reactivation"
-	case "risky", "risk", "at risk", "at_risk":
-		return "risky_checkin"
-	case "active", "warm", "new":
-		return "active_upsell"
-	default:
-		return "lapsed_reactivation"
-	}
-}
-
-func contactBlocked(contact marketingContact) (bool, string) {
-	if isYes(contact.DoNotContact) {
-		return true, "do_not_contact is yes"
-	}
-	if contact.WhatsAppOptIn != "" && !isYes(contact.WhatsAppOptIn) {
-		return true, "whatsapp_opt_in is not yes"
-	}
-	return false, ""
-}
-
 func isYes(value string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(value))
 	return normalized == "yes" || normalized == "true" || normalized == "1" || normalized == "y"
@@ -557,32 +394,6 @@ func lookupString(payload interface{}, keys ...string) string {
 		return valueToString(value)
 	}
 	return ""
-}
-
-func lookupStringSlice(payload interface{}, keys ...string) []string {
-	keySet := make(map[string]struct{}, len(keys))
-	for _, key := range keys {
-		keySet[normalizeKey(key)] = struct{}{}
-	}
-	value, ok := findValue(payload, keySet)
-	if !ok {
-		return nil
-	}
-	switch v := value.(type) {
-	case []interface{}:
-		values := make([]string, 0, len(v))
-		for _, item := range v {
-			if str := valueToString(item); str != "" {
-				values = append(values, str)
-			}
-		}
-		return values
-	default:
-		if str := valueToString(v); str != "" {
-			return []string{str}
-		}
-		return nil
-	}
 }
 
 func findValue(value interface{}, keys map[string]struct{}) (interface{}, bool) {

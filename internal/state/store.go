@@ -81,8 +81,12 @@ type StateStore interface {
 	SetOAuthTokens(accessToken, refreshToken string) error
 	GetRecordHash(recordID string) (string, error)
 	SetRecordHash(recordID string, hash string) error
+	GetAllRecordHashes() (map[string]string, error)
+	SetRecordHashes(hashes map[string]string) error
 	GetCustomerStatus(customerID string) (string, error)
 	SetCustomerStatus(customerID string, status string) error
+	GetAllCustomerStatuses() (map[string]string, error)
+	SetCustomerStatuses(statuses map[string]string) error
 	GetSyncRunStatus() (SyncRunStatus, error)
 	StartSyncRun(triggeredBy string) (int64, error)
 	FinishSyncRun(runID int64, errText string) error
@@ -246,6 +250,48 @@ func (s *SQLiteStore) SetRecordHash(recordID string, hash string) error {
 	return err
 }
 
+func (s *SQLiteStore) GetAllRecordHashes() (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT record_id, hash FROM record_hashes`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	hashes := make(map[string]string)
+	for rows.Next() {
+		var id, hash string
+		if err := rows.Scan(&id, &hash); err != nil {
+			return nil, err
+		}
+		hashes[id] = hash
+	}
+	return hashes, rows.Err()
+}
+
+func (s *SQLiteStore) SetRecordHashes(hashes map[string]string) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(
+		`INSERT INTO record_hashes (record_id, hash) VALUES (?, ?)
+		 ON CONFLICT(record_id) DO UPDATE SET hash = excluded.hash`,
+	)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for id, hash := range hashes {
+		if _, err := stmt.Exec(id, hash); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *SQLiteStore) GetCustomerStatus(customerID string) (string, error) {
 	var status string
 	err := s.db.QueryRow(`SELECT status FROM customer_status WHERE customer_id = ?`, customerID).Scan(&status)
@@ -262,6 +308,48 @@ func (s *SQLiteStore) SetCustomerStatus(customerID string, status string) error 
 		customerID, status,
 	)
 	return err
+}
+
+func (s *SQLiteStore) GetAllCustomerStatuses() (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT customer_id, status FROM customer_status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	statuses := make(map[string]string)
+	for rows.Next() {
+		var id, status string
+		if err := rows.Scan(&id, &status); err != nil {
+			return nil, err
+		}
+		statuses[id] = status
+	}
+	return statuses, rows.Err()
+}
+
+func (s *SQLiteStore) SetCustomerStatuses(statuses map[string]string) error {
+	if len(statuses) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(
+		`INSERT INTO customer_status (customer_id, status) VALUES (?, ?)
+		 ON CONFLICT(customer_id) DO UPDATE SET status = excluded.status`,
+	)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for id, status := range statuses {
+		if _, err := stmt.Exec(id, status); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) GetSyncRunStatus() (SyncRunStatus, error) {

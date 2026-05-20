@@ -42,7 +42,7 @@ func main() {
 		log.Fatalf("Failed to create Attio client: %v", err)
 	}
 
-	runner := sync.NewRunner(zohoClient, attioClient, store, cfg.lowStockThreshold, cfg.forceFullSync)
+	runner := sync.NewRunner(zohoClient, attioClient, store, cfg.lowStockThreshold, cfg.forceFullSync, cfg.customerLimit)
 
 	// Track active run ID so we can mark it failed on shutdown.
 	var activeRunMu gosync.Mutex
@@ -144,6 +144,7 @@ type config struct {
 	syncIntervalMin   int
 	databaseURL       string
 	stateDBPath       string
+	customerLimit     int
 }
 
 func loadConfig() config {
@@ -159,6 +160,7 @@ func loadConfig() config {
 		syncIntervalMin:   envInt("SYNC_INTERVAL_MINUTES", 180),
 		databaseURL:       os.Getenv("DATABASE_URL"),
 		stateDBPath:       envDefault("STATE_DB_PATH", "./sync_state.db"),
+		customerLimit:     envInt("SYNC_LIMIT", 0),
 	}
 	return cfg
 }

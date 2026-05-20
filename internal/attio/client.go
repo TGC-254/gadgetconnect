@@ -122,6 +122,7 @@ func (c *Client) FindRecordByAttribute(objectSlug, attr, value string) (map[stri
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
+	<-c.throttle
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("attio query: %w", err)

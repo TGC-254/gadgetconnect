@@ -148,3 +148,36 @@ func TestCustomerPurchaseAttioDataCreatesCuratedLineItemRecord(t *testing.T) {
 		t.Fatal("product record reference missing")
 	}
 }
+
+func TestCustomerPurchaseAttioDataCanCreateUnlinkedCustomerPurchase(t *testing.T) {
+	data, _, _ := customerPurchaseAttioData(zoho.SalesOrder{
+		ID:          "inv_1",
+		ContactID:   "cust_1",
+		ContactName: "Jane Customer",
+		GrandTotal:  90000,
+		CreatedTime: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	}, zoho.LineItem{
+		ProductID:   "prod_1",
+		ProductName: "iPhone 13",
+		Quantity:    1,
+		TotalPrice:  90000,
+	}, 0, "", "", nil, nil)
+
+	if got := data["zoho_customer_id"]; got != "cust_1" {
+		t.Fatalf("zoho_customer_id = %q", got)
+	}
+	if _, ok := data["customer"]; ok {
+		t.Fatal("customer record reference should be omitted when the Attio record ID is unavailable")
+	}
+}
+
+func TestAttioRecordIDExtractsQueryResultID(t *testing.T) {
+	got := attioRecordID(map[string]interface{}{
+		"id": map[string]interface{}{
+			"record_id": "attio_customer_1",
+		},
+	})
+	if got != "attio_customer_1" {
+		t.Fatalf("attioRecordID = %q", got)
+	}
+}

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"time"
@@ -12,6 +13,12 @@ import (
 // through a normal DATABASE_URL connection string.
 type PostgresStore struct {
 	db *sql.DB
+}
+
+const postgresOperationTimeout = 30 * time.Second
+
+func postgresContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), postgresOperationTimeout)
 }
 
 func NewPostgresStore(databaseURL string) (*PostgresStore, error) {
@@ -103,7 +110,9 @@ func migratePostgres(db *sql.DB) error {
 
 func (s *PostgresStore) GetLastSyncTime() (time.Time, error) {
 	var val string
-	err := s.db.QueryRow(`SELECT value FROM sync_state WHERE key = 'last_sync_time'`).Scan(&val)
+	ctx, cancel := postgresContext()
+	defer cancel()
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM sync_state WHERE key = 'last_sync_time'`).Scan(&val)
 	if err == sql.ErrNoRows {
 		return time.Time{}, nil
 	}
@@ -114,7 +123,9 @@ func (s *PostgresStore) GetLastSyncTime() (time.Time, error) {
 }
 
 func (s *PostgresStore) SetLastSyncTime(t time.Time) error {
-	_, err := s.db.Exec(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO sync_state (key, value) VALUES ('last_sync_time', $1)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		t.Format(time.RFC3339),
@@ -124,7 +135,9 @@ func (s *PostgresStore) SetLastSyncTime(t time.Time) error {
 
 func (s *PostgresStore) GetProductStock(productID string) (int, error) {
 	var qty int
-	err := s.db.QueryRow(`SELECT quantity FROM product_stock WHERE product_id = $1`, productID).Scan(&qty)
+	ctx, cancel := postgresContext()
+	defer cancel()
+	err := s.db.QueryRowContext(ctx, `SELECT quantity FROM product_stock WHERE product_id = $1`, productID).Scan(&qty)
 	if err == sql.ErrNoRows {
 		return -1, nil
 	}
@@ -132,7 +145,9 @@ func (s *PostgresStore) GetProductStock(productID string) (int, error) {
 }
 
 func (s *PostgresStore) SetProductStock(productID string, qty int) error {
-	_, err := s.db.Exec(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO product_stock (product_id, quantity) VALUES ($1, $2)
 		 ON CONFLICT(product_id) DO UPDATE SET quantity = excluded.quantity, updated_at = now()`,
 		productID,
@@ -141,9 +156,69 @@ func (s *PostgresStore) SetProductStock(productID string, qty int) error {
 	return err
 }
 
+func (s *PostgresStore) GetProductStocks(productIDs []string) (map[string]int, error) {
+	stocks := make(map[string]int)
+	if len(productIDs) == 0 {
+		return stocks, nil
+	}
+
+	ctx, cancel := postgresContext()
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT product_id, quantity
+		   FROM product_stock
+		  WHERE product_id = ANY($1::text[])`,
+		pq.Array(productIDs),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var productID string
+		var quantity int
+		if err := rows.Scan(&productID, &quantity); err != nil {
+			return nil, err
+		}
+		stocks[productID] = quantity
+	}
+	return stocks, rows.Err()
+}
+
+func (s *PostgresStore) SetProductStocks(stocks map[string]int) error {
+	if len(stocks) == 0 {
+		return nil
+	}
+
+	productIDs := make([]string, 0, len(stocks))
+	quantities := make([]int, 0, len(stocks))
+	for productID, quantity := range stocks {
+		productIDs = append(productIDs, productID)
+		quantities = append(quantities, quantity)
+	}
+
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO product_stock (product_id, quantity)
+		 SELECT product_id, quantity
+		   FROM unnest($1::text[], $2::int[]) AS input(product_id, quantity)
+		  WHERE product_id <> ''
+		 ON CONFLICT(product_id) DO UPDATE
+		    SET quantity = excluded.quantity,
+		        updated_at = now()`,
+		pq.Array(productIDs),
+		pq.Array(quantities),
+	)
+	return err
+}
+
 func (s *PostgresStore) GetOAuthTokens() (string, string, error) {
 	var access, refresh string
-	err := s.db.QueryRow(`SELECT access_token, refresh_token FROM oauth_tokens WHERE id = 1`).Scan(&access, &refresh)
+	ctx, cancel := postgresContext()
+	defer cancel()
+	err := s.db.QueryRowContext(ctx, `SELECT access_token, refresh_token FROM oauth_tokens WHERE id = 1`).Scan(&access, &refresh)
 	if err == sql.ErrNoRows {
 		return "", "", nil
 	}
@@ -151,7 +226,9 @@ func (s *PostgresStore) GetOAuthTokens() (string, string, error) {
 }
 
 func (s *PostgresStore) SetOAuthTokens(accessToken, refreshToken string) error {
-	_, err := s.db.Exec(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO oauth_tokens (id, access_token, refresh_token) VALUES (1, $1, $2)
 		 ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token,
 		                               refresh_token = excluded.refresh_token,
@@ -164,7 +241,9 @@ func (s *PostgresStore) SetOAuthTokens(accessToken, refreshToken string) error {
 
 func (s *PostgresStore) GetRecordHash(recordID string) (string, error) {
 	var hash string
-	err := s.db.QueryRow(`SELECT hash FROM record_hashes WHERE record_id = $1`, recordID).Scan(&hash)
+	ctx, cancel := postgresContext()
+	defer cancel()
+	err := s.db.QueryRowContext(ctx, `SELECT hash FROM record_hashes WHERE record_id = $1`, recordID).Scan(&hash)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -172,7 +251,9 @@ func (s *PostgresStore) GetRecordHash(recordID string) (string, error) {
 }
 
 func (s *PostgresStore) SetRecordHash(recordID string, hash string) error {
-	_, err := s.db.Exec(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO record_hashes (record_id, hash) VALUES ($1, $2)
 		 ON CONFLICT(record_id) DO UPDATE SET hash = excluded.hash`,
 		recordID,
@@ -181,9 +262,52 @@ func (s *PostgresStore) SetRecordHash(recordID string, hash string) error {
 	return err
 }
 
+func (s *PostgresStore) GetAllRecordHashes() (map[string]string, error) {
+	ctx, cancel := postgresContext()
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx, `SELECT record_id, hash FROM record_hashes`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	hashes := make(map[string]string)
+	for rows.Next() {
+		var id, hash string
+		if err := rows.Scan(&id, &hash); err != nil {
+			return nil, err
+		}
+		hashes[id] = hash
+	}
+	return hashes, rows.Err()
+}
+
+func (s *PostgresStore) SetRecordHashes(hashes map[string]string) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(hashes))
+	vals := make([]string, 0, len(hashes))
+	for id, hash := range hashes {
+		ids = append(ids, id)
+		vals = append(vals, hash)
+	}
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO record_hashes (record_id, hash)
+		 SELECT record_id, hash
+		   FROM unnest($1::text[], $2::text[]) AS input(record_id, hash)
+		 ON CONFLICT(record_id) DO UPDATE SET hash = excluded.hash`,
+		pq.Array(ids), pq.Array(vals),
+	)
+	return err
+}
+
 func (s *PostgresStore) GetCustomerStatus(customerID string) (string, error) {
 	var status string
-	err := s.db.QueryRow(`SELECT status FROM customer_status WHERE customer_id = $1`, customerID).Scan(&status)
+	ctx, cancel := postgresContext()
+	defer cancel()
+	err := s.db.QueryRowContext(ctx, `SELECT status FROM customer_status WHERE customer_id = $1`, customerID).Scan(&status)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -191,7 +315,9 @@ func (s *PostgresStore) GetCustomerStatus(customerID string) (string, error) {
 }
 
 func (s *PostgresStore) SetCustomerStatus(customerID string, status string) error {
-	_, err := s.db.Exec(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO customer_status (customer_id, status) VALUES ($1, $2)
 		 ON CONFLICT(customer_id) DO UPDATE SET status = excluded.status`,
 		customerID,
@@ -200,9 +326,52 @@ func (s *PostgresStore) SetCustomerStatus(customerID string, status string) erro
 	return err
 }
 
+func (s *PostgresStore) GetAllCustomerStatuses() (map[string]string, error) {
+	ctx, cancel := postgresContext()
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx, `SELECT customer_id, status FROM customer_status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	statuses := make(map[string]string)
+	for rows.Next() {
+		var id, status string
+		if err := rows.Scan(&id, &status); err != nil {
+			return nil, err
+		}
+		statuses[id] = status
+	}
+	return statuses, rows.Err()
+}
+
+func (s *PostgresStore) SetCustomerStatuses(statuses map[string]string) error {
+	if len(statuses) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(statuses))
+	vals := make([]string, 0, len(statuses))
+	for id, status := range statuses {
+		ids = append(ids, id)
+		vals = append(vals, status)
+	}
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO customer_status (customer_id, status)
+		 SELECT customer_id, status
+		   FROM unnest($1::text[], $2::text[]) AS input(customer_id, status)
+		 ON CONFLICT(customer_id) DO UPDATE SET status = excluded.status`,
+		pq.Array(ids), pq.Array(vals),
+	)
+	return err
+}
+
 func (s *PostgresStore) GetSyncRunStatus() (SyncRunStatus, error) {
 	var status SyncRunStatus
-	if err := s.db.QueryRow(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*),
 		        COUNT(*) FILTER (WHERE status = 'succeeded'),
 		        COUNT(*) FILTER (WHERE status = 'failed')
@@ -214,7 +383,7 @@ func (s *PostgresStore) GetSyncRunStatus() (SyncRunStatus, error) {
 	var runStatus string
 	var finishedAt sql.NullTime
 	var errText sql.NullString
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`SELECT id,
 		        triggered_by,
 		        status,
@@ -244,7 +413,9 @@ func (s *PostgresStore) GetSyncRunStatus() (SyncRunStatus, error) {
 
 func (s *PostgresStore) StartSyncRun(triggeredBy string) (int64, error) {
 	now := time.Now().UTC()
-	if _, err := s.db.Exec(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	if _, err := s.db.ExecContext(ctx,
 		`UPDATE sync_runs
 		    SET status = 'failed',
 		        finished_at = $1,
@@ -258,7 +429,7 @@ func (s *PostgresStore) StartSyncRun(triggeredBy string) (int64, error) {
 	}
 
 	var runID int64
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`INSERT INTO sync_runs (triggered_by, status, started_at)
 		 VALUES ($1, 'running', $2)
 		 RETURNING id`,
@@ -279,7 +450,9 @@ func (s *PostgresStore) FinishSyncRun(runID int64, errText string) error {
 	if errText != "" {
 		status = "failed"
 	}
-	_, err := s.db.Exec(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
 		`UPDATE sync_runs
 		    SET status = $1, finished_at = $2, error = $3
 		  WHERE id = $4`,
@@ -292,7 +465,9 @@ func (s *PostgresStore) FinishSyncRun(runID int64, errText string) error {
 }
 
 func (s *PostgresStore) SaveSyncSummary(runID int64, summary SyncSummaryData) error {
-	_, err := s.db.Exec(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO sync_summaries (run_id, customers_total, customers_upserted, customers_unchanged, customer_errors, products_total, products_upserted, products_unchanged, product_errors, stock_events, contacts_fetched, orders_fetched)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		 ON CONFLICT(run_id) DO UPDATE SET
@@ -311,7 +486,9 @@ func (s *PostgresStore) SaveSyncSummary(runID int64, summary SyncSummaryData) er
 
 func (s *PostgresStore) GetLatestSyncSummary() (*SyncSummaryData, error) {
 	var d SyncSummaryData
-	err := s.db.QueryRow(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	err := s.db.QueryRowContext(ctx,
 		`SELECT run_id, customers_total, customers_upserted, customers_unchanged, customer_errors,
 		        products_total, products_upserted, products_unchanged, product_errors,
 		        stock_events, contacts_fetched, orders_fetched
@@ -329,7 +506,9 @@ func (s *PostgresStore) GetLatestSyncSummary() (*SyncSummaryData, error) {
 }
 
 func (s *PostgresStore) GetRecentSyncRuns(limit int) ([]SyncRunRecord, error) {
-	rows, err := s.db.Query(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, triggered_by, status, started_at, finished_at, error
 		   FROM sync_runs ORDER BY id DESC LIMIT $1`, limit)
 	if err != nil {
@@ -356,7 +535,9 @@ func (s *PostgresStore) GetRecentSyncRuns(limit int) ([]SyncRunRecord, error) {
 }
 
 func (s *PostgresStore) RecordWhatsAppMessage(phone, templateName, status, messageID string) error {
-	_, err := s.db.Exec(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO whatsapp_messages (phone, template_name, status, message_id) VALUES ($1, $2, $3, $4)`,
 		phone, templateName, status, messageID,
 	)
@@ -365,7 +546,9 @@ func (s *PostgresStore) RecordWhatsAppMessage(phone, templateName, status, messa
 
 func (s *PostgresStore) GetWhatsAppStats() (WhatsAppStats, error) {
 	var stats WhatsAppStats
-	err := s.db.QueryRow(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	err := s.db.QueryRowContext(ctx,
 		`SELECT
 			COUNT(*) FILTER (WHERE status = 'sent'),
 			COUNT(*) FILTER (WHERE status = 'skipped'),
@@ -377,7 +560,9 @@ func (s *PostgresStore) GetWhatsAppStats() (WhatsAppStats, error) {
 }
 
 func (s *PostgresStore) GetRecentWhatsAppMessages(limit int) ([]WhatsAppMessage, error) {
-	rows, err := s.db.Query(
+	ctx, cancel := postgresContext()
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, phone, template_name, status, COALESCE(message_id, ''), sent_at
 		   FROM whatsapp_messages ORDER BY id DESC LIMIT $1`, limit)
 	if err != nil {
@@ -396,7 +581,9 @@ func (s *PostgresStore) GetRecentWhatsAppMessages(limit int) ([]WhatsAppMessage,
 }
 
 func (s *PostgresStore) GetCustomerStatusCounts() (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT status, COUNT(*) FROM customer_status GROUP BY status`)
+	ctx, cancel := postgresContext()
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM customer_status GROUP BY status`)
 	if err != nil {
 		return nil, err
 	}

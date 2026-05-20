@@ -13,7 +13,6 @@ import (
 	"gadgetconnect/internal/sync"
 	"gadgetconnect/internal/twilio"
 	"gadgetconnect/internal/web"
-	"gadgetconnect/internal/whatsapp"
 	"gadgetconnect/internal/zoho"
 )
 
@@ -44,20 +43,6 @@ func main() {
 		log.Fatalf("Failed to create Attio client: %v", err)
 	}
 
-	var whatsappClient *whatsapp.Client
-	if cfg.whatsappAccessToken != "" || cfg.whatsappPhoneNumberID != "" {
-		whatsappClient, err = whatsapp.NewClient(whatsapp.Config{
-			AccessToken:   cfg.whatsappAccessToken,
-			PhoneNumberID: cfg.whatsappPhoneNumberID,
-			APIVersion:    cfg.whatsappAPIVersion,
-		})
-		if err != nil {
-			log.Fatalf("Failed to create WhatsApp client: %v", err)
-		}
-	} else {
-		log.Println("WhatsApp client disabled: WHATSAPP_TOKEN/WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID are not set")
-	}
-
 	var twilioClient *twilio.Client
 	if cfg.twilioAccountSID != "" || cfg.twilioAuthToken != "" || cfg.twilioWhatsAppFrom != "" {
 		twilioClient, err = twilio.NewClient(twilio.Config{
@@ -82,16 +67,16 @@ func main() {
 		log.Println("WARNING: TWILIO_WEBHOOK_AUTH_TOKEN/TWILIO_AUTH_TOKEN is not set — /webhooks/twilio/whatsapp signature validation is disabled")
 	}
 
-	runner := sync.NewRunner(zohoClient, attioClient, store, cfg.lowStockThreshold, cfg.forceFullSync)
-	server := web.NewServer(runner, store, attioClient, whatsappClient, twilioClient, zohoClient, web.Config{
-		AdminToken:               cfg.webAdminToken,
-		AttioWebhookToken:        cfg.attioWebhookToken,
-		WhatsAppVerifyToken:      cfg.whatsappVerifyToken,
-		DefaultTemplateName:      cfg.whatsappTemplateName,
-		DefaultTemplateLanguage:  cfg.whatsappTemplateLanguage,
-		DefaultTemplateParamKeys: cfg.whatsappTemplateParamKeys,
-		CustomerActionObject:     cfg.customerActionObject,
-		TwilioWebhookAuthToken:   cfg.twilioWebhookAuthToken,
+	runner := sync.NewRunner(zohoClient, attioClient, store, cfg.lowStockThreshold, cfg.forceFullSync, 0)
+	server := web.NewServer(runner, store, attioClient, twilioClient, zohoClient, web.Config{
+		AdminToken:             cfg.webAdminToken,
+		AttioWebhookToken:      cfg.attioWebhookToken,
+		CustomerActionObject:   cfg.customerActionObject,
+		TwilioWebhookAuthToken: cfg.twilioWebhookAuthToken,
+		VapiAPIKey:             cfg.vapiAPIKey,
+		VapiWebhookSecret:      cfg.vapiWebhookSecret,
+		VapiAssistantID:        cfg.vapiAssistantID,
+		VapiPhoneNumberID:      cfg.vapiPhoneNumberID,
 	})
 
 	httpServer := &http.Server{
@@ -117,20 +102,17 @@ type config struct {
 	forceFullSync             bool
 	databaseURL               string
 	stateDBPath               string
-	webAdminToken             string
-	attioWebhookToken         string
-	whatsappAccessToken       string
-	whatsappPhoneNumberID     string
-	whatsappAPIVersion        string
-	whatsappVerifyToken       string
-	whatsappTemplateName      string
-	whatsappTemplateLanguage  string
-	whatsappTemplateParamKeys []string
-	twilioAccountSID          string
+	webAdminToken    string
+	attioWebhookToken string
+	twilioAccountSID  string
 	twilioAuthToken           string
 	twilioWhatsAppFrom        string
 	twilioWebhookAuthToken    string
 	customerActionObject      string
+	vapiAPIKey                string
+	vapiWebhookSecret         string
+	vapiAssistantID           string
+	vapiPhoneNumberID         string
 }
 
 func loadConfig() config {
@@ -145,20 +127,17 @@ func loadConfig() config {
 		forceFullSync:             envBool("FORCE_FULL_SYNC", false),
 		databaseURL:               os.Getenv("DATABASE_URL"),
 		stateDBPath:               envDefault("STATE_DB_PATH", "./sync_state.db"),
-		webAdminToken:             os.Getenv("WEB_ADMIN_TOKEN"),
-		attioWebhookToken:         os.Getenv("ATTIO_WEBHOOK_TOKEN"),
-		whatsappAccessToken:       envDefault("WHATSAPP_ACCESS_TOKEN", os.Getenv("WHATSAPP_TOKEN")),
-		whatsappPhoneNumberID:     os.Getenv("WHATSAPP_PHONE_NUMBER_ID"),
-		whatsappAPIVersion:        envDefault("WHATSAPP_GRAPH_VERSION", "v25.0"),
-		whatsappVerifyToken:       os.Getenv("WHATSAPP_VERIFY_TOKEN"),
-		whatsappTemplateName:      os.Getenv("WHATSAPP_TEMPLATE_NAME"),
-		whatsappTemplateLanguage:  envDefault("WHATSAPP_TEMPLATE_LANGUAGE", "en"),
-		whatsappTemplateParamKeys: envCSV("WHATSAPP_TEMPLATE_PARAM_KEYS", []string{"name"}),
-		twilioAccountSID:          os.Getenv("TWILIO_ACCOUNT_SID"),
+		webAdminToken:     os.Getenv("WEB_ADMIN_TOKEN"),
+		attioWebhookToken: os.Getenv("ATTIO_WEBHOOK_TOKEN"),
+		twilioAccountSID:  os.Getenv("TWILIO_ACCOUNT_SID"),
 		twilioAuthToken:           os.Getenv("TWILIO_AUTH_TOKEN"),
 		twilioWhatsAppFrom:        os.Getenv("TWILIO_WHATSAPP_FROM"),
 		twilioWebhookAuthToken:    envDefault("TWILIO_WEBHOOK_AUTH_TOKEN", os.Getenv("TWILIO_AUTH_TOKEN")),
 		customerActionObject:      envDefault("ATTIO_CUSTOMER_ACTION_OBJECT", "customers"),
+		vapiAPIKey:                os.Getenv("VAPI_API_KEY"),
+		vapiWebhookSecret:         os.Getenv("VAPI_WEBHOOK_SECRET"),
+		vapiAssistantID:           os.Getenv("VAPI_ASSISTANT_ID"),
+		vapiPhoneNumberID:         os.Getenv("VAPI_PHONE_NUMBER_ID"),
 	}
 }
 

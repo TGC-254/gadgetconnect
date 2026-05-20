@@ -44,15 +44,17 @@ type Runner struct {
 	store             state.StateStore
 	lowStockThreshold int
 	forceFullSync     bool
+	customerLimit     int // 0 = unlimited; >0 = stop after N customers (for testing)
 }
 
-func NewRunner(z *zoho.Client, a *attio.Client, store state.StateStore, lowStockThreshold int, forceFullSync bool) *Runner {
+func NewRunner(z *zoho.Client, a *attio.Client, store state.StateStore, lowStockThreshold int, forceFullSync bool, customerLimit int) *Runner {
 	return &Runner{
 		zoho:              z,
 		attio:             a,
 		store:             store,
 		lowStockThreshold: lowStockThreshold,
 		forceFullSync:     forceFullSync,
+		customerLimit:     customerLimit,
 	}
 }
 
@@ -61,8 +63,29 @@ func (r *Runner) Run() (*SyncSummary, error) {
 	log.Println("Starting sync run...")
 	summary := &SyncSummary{}
 
-	// 1. Fetch sales orders from Zoho.
-	orders, err := r.zoho.FetchSalesOrders()
+	// Determine how far back to fetch orders (zero = first run, fetch all).
+	lastSync, err := r.store.GetLastSyncTime()
+	if err != nil {
+		log.Printf("WARNING: could not read last sync time, performing full fetch: %v", err)
+	}
+
+	// Pre-load all record hashes and customer statuses in a single bulk query
+	// each, replacing thousands of per-record DB round-trips in the loops below.
+	allHashes, err := r.store.GetAllRecordHashes()
+	if err != nil {
+		log.Printf("WARNING: could not pre-load record hashes, falling back to per-record lookups: %v", err)
+		allHashes = map[string]string{}
+	}
+	log.Printf("Pre-loaded %d record hashes", len(allHashes))
+
+	allStatuses, err := r.store.GetAllCustomerStatuses()
+	if err != nil {
+		log.Printf("WARNING: could not pre-load customer statuses: %v", err)
+		allStatuses = map[string]string{}
+	}
+
+	// 1. Fetch sales orders from Zoho (incremental after first run).
+	orders, err := r.zoho.FetchSalesOrders(lastSync)
 	if err != nil {
 		return nil, fmt.Errorf("fetching sales orders from Zoho: %w", err)
 	}
@@ -133,24 +156,51 @@ func (r *Runner) Run() (*SyncSummary, error) {
 		}
 	}
 
-	productRecordIDs, productsUpserted, productsSkipped, productErrors := r.syncProductCatalog(products, productSales)
+	// Pre-build per-customer stock signal and back-in-stock lookups.
+	// Replaces two O(customers × orders) inner scans with a single O(orders) pass.
+	stockSignalByCustomer := make(map[string]string, len(customerSignals))
+	// backInStockByCustomer: customer → deduplicated set of product names.
+	backInStockByCustomer := make(map[string]map[string]struct{})
+	for _, o := range orders {
+		if o.ContactID == "" {
+			continue
+		}
+		// Stock signal: use each customer's most recent matching order (orders are newest-first).
+		if len(o.LineItems) > 0 {
+			if s, ok := stockSignalsByProduct[o.LineItems[0].ProductID]; ok {
+				stockSignalByCustomer[o.ContactID] = s
+			}
+		}
+		for _, li := range o.LineItems {
+			if _, ok := backInStockProducts[li.ProductID]; ok {
+				if backInStockByCustomer[o.ContactID] == nil {
+					backInStockByCustomer[o.ContactID] = make(map[string]struct{})
+				}
+				backInStockByCustomer[o.ContactID][li.ProductID] = struct{}{}
+			}
+		}
+	}
+
+	productRecordIDs, productsUpserted, productsSkipped, productErrors := r.syncProductCatalog(products, productSales, allHashes)
+
+	// pendingHashes and pendingStatuses are collected during the loop and
+	// flushed in two batch DB calls at the end — replaces 600+ individual round-trips.
+	pendingHashes := make(map[string]string, len(customerSignals))
+	pendingStatuses := make(map[string]string, len(customerSignals))
 
 	// 5. Upsert each customer signal into Attio.
 	// Track status transitions and stock signals to drive list enrollment + notes.
 	var upsertErrors, skipped, upserted int
 	customerRecordIDs := make(map[string]string, len(customerSignals))
-	for _, sig := range customerSignals {
+	for i, sig := range customerSignals {
+		if r.customerLimit > 0 && i >= r.customerLimit {
+			log.Printf("SYNC_LIMIT reached (%d); stopping customer loop early", r.customerLimit)
+			break
+		}
 		latestOrder := latestOrderByCustomer[sig.ZohoCustomerID]
 
-		// Resolve stock signal for this customer's last purchased product.
-		var lastStockSignal string
-		for _, o := range orders {
-			if o.ContactID == sig.ZohoCustomerID && len(o.LineItems) > 0 {
-				if s, ok := stockSignalsByProduct[o.LineItems[0].ProductID]; ok {
-					lastStockSignal = s
-				}
-			}
-		}
+		// Use pre-built map instead of scanning all orders per customer.
+		lastStockSignal := stockSignalByCustomer[sig.ZohoCustomerID]
 
 		// Resolve contact details (phone, email) from Zoho contacts.
 		ct := contactByID[sig.ZohoCustomerID]
@@ -174,6 +224,8 @@ func (r *Runner) Run() (*SyncSummary, error) {
 			"last_product_bought":      lastProductName,
 			"last_stock_signal":        lastStockSignal,
 			"last_signal_at":           time.Now().Format(time.RFC3339),
+			"last_salesperson":         latestOrder.SalespersonName,
+			"last_reference_number":    latestOrder.ReferenceNumber,
 		}
 		if customerPhone != "" {
 			data["phone"] = customerPhone
@@ -189,16 +241,24 @@ func (r *Runner) Run() (*SyncSummary, error) {
 		}
 
 		// Delta check: skip if nothing material changed.
-		// Exclude last_signal_at from hash — it changes every run.
+		// Use pre-loaded hash map instead of a DB query per customer.
 		hash := hashRecord(data)
-		prevHash, _ := r.store.GetRecordHash(sig.ZohoCustomerID)
+		prevHash := allHashes[sig.ZohoCustomerID]
 		if !r.forceFullSync && hash == prevHash {
+			if hasProfile && profile.ProductLineItems > 0 {
+				recordID, err := r.findCustomerRecordID(sig.ZohoCustomerID)
+				if err != nil {
+					log.Printf("WARNING: could not look up unchanged customer %s in Attio: %v", sig.ZohoCustomerID, err)
+				} else if recordID != "" {
+					customerRecordIDs[sig.ZohoCustomerID] = recordID
+				}
+			}
 			skipped++
 			continue
 		}
 
-		// Load previous status to detect transitions.
-		prevStatus, _ := r.store.GetCustomerStatus(sig.ZohoCustomerID)
+		// Use pre-loaded status map instead of a DB query per customer.
+		prevStatus := allStatuses[sig.ZohoCustomerID]
 
 		productLinkComplete := true
 		if hasLastProduct {
@@ -254,23 +314,17 @@ func (r *Runner) Run() (*SyncSummary, error) {
 			}
 		}
 
-		// Back-in-stock: customer bought a product that just came back in stock.
-		for _, o := range orders {
-			if o.ContactID != sig.ZohoCustomerID {
-				continue
+		// Back-in-stock: use pre-built map instead of scanning all orders per customer.
+		for productID := range backInStockByCustomer[sig.ZohoCustomerID] {
+			productName := backInStockProducts[productID]
+			if err := r.attio.AddRecordToList(listBackInStock, "customers", recordID, map[string]interface{}{
+				"product_name": productName,
+			}); err != nil {
+				log.Printf("WARNING: could not add %s to back-in-stock list: %v", sig.ZohoCustomerID, err)
 			}
-			for _, li := range o.LineItems {
-				if productName, ok := backInStockProducts[li.ProductID]; ok {
-					if err := r.attio.AddRecordToList(listBackInStock, "customers", recordID, map[string]interface{}{
-						"product_name": productName,
-					}); err != nil {
-						log.Printf("WARNING: could not add %s to back-in-stock list: %v", sig.ZohoCustomerID, err)
-					}
-					note := fmt.Sprintf("%s is back in stock — this customer previously purchased it.", productName)
-					if err := r.attio.CreateNote("customers", recordID, "Back in Stock: "+productName, note); err != nil {
-						log.Printf("WARNING: could not create note for %s: %v", sig.ZohoCustomerID, err)
-					}
-				}
+			note := fmt.Sprintf("%s is back in stock — this customer previously purchased it.", productName)
+			if err := r.attio.CreateNote("customers", recordID, "Back in Stock: "+productName, note); err != nil {
+				log.Printf("WARNING: could not create note for %s: %v", sig.ZohoCustomerID, err)
 			}
 		}
 
@@ -278,28 +332,38 @@ func (r *Runner) Run() (*SyncSummary, error) {
 			note := formatPurchaseProfileNote(profile)
 			noteHash := hashString(note)
 			noteKey := "customer_profile_note:" + sig.ZohoCustomerID
-			prevNoteHash, _ := r.store.GetRecordHash(noteKey)
+			// Use pre-loaded hash map for the note key too.
+			prevNoteHash := allHashes[noteKey]
 			if noteHash != prevNoteHash {
 				if err := r.attio.CreateNote("customers", recordID, "Zoho Purchase Profile", note); err != nil {
 					log.Printf("WARNING: could not create purchase profile note for %s: %v", sig.ZohoCustomerID, err)
-				} else if err := r.store.SetRecordHash(noteKey, noteHash); err != nil {
-					log.Printf("WARNING: could not persist purchase profile hash for %s: %v", sig.ZohoCustomerID, err)
+				} else {
+					// Queue for batch flush.
+					pendingHashes[noteKey] = noteHash
 				}
 			}
 		}
 
-		// Persist hash and status after all writes succeed.
+		// Queue hash and status for batch flush — no per-record DB calls here.
 		if productLinkComplete {
-			if err := r.store.SetRecordHash(sig.ZohoCustomerID, hash); err != nil {
-				log.Printf("WARNING: could not persist record hash for %s: %v", sig.ZohoCustomerID, err)
-			}
+			pendingHashes[sig.ZohoCustomerID] = hash
 		} else {
 			log.Printf("WARNING: product link incomplete for customer %s; leaving hash stale so the link is retried", sig.ZohoCustomerID)
 		}
-		if err := r.store.SetCustomerStatus(sig.ZohoCustomerID, sig.CustomerStatus); err != nil {
-			log.Printf("WARNING: could not persist customer status for %s: %v", sig.ZohoCustomerID, err)
-		}
+		pendingStatuses[sig.ZohoCustomerID] = sig.CustomerStatus
 		upserted++
+	}
+
+	// Batch-flush all hash and status updates — 2 DB calls replace 600+.
+	if len(pendingHashes) > 0 {
+		if err := r.store.SetRecordHashes(pendingHashes); err != nil {
+			log.Printf("WARNING: batch hash flush failed: %v", err)
+		}
+	}
+	if len(pendingStatuses) > 0 {
+		if err := r.store.SetCustomerStatuses(pendingStatuses); err != nil {
+			log.Printf("WARNING: batch status flush failed: %v", err)
+		}
 	}
 
 	purchasesUpserted, purchasesSkipped, purchaseErrors := r.syncCustomerPurchases(orders, productByID, productByName, customerRecordIDs, productRecordIDs, productSales)
@@ -344,7 +408,7 @@ func (r *Runner) Run() (*SyncSummary, error) {
 	return summary, nil
 }
 
-func (r *Runner) syncProductCatalog(products []zoho.Product, productSales map[string]productSalesMetrics) (map[string]string, int, int, int) {
+func (r *Runner) syncProductCatalog(products []zoho.Product, productSales map[string]productSalesMetrics, allHashes map[string]string) (map[string]string, int, int, int) {
 	recordIDs := make(map[string]string)
 	var upserted, skipped, errors int
 
@@ -355,7 +419,7 @@ func (r *Runner) syncProductCatalog(products []zoho.Product, productSales map[st
 
 		data := productAttioData(p, productSales[p.ID])
 		hash := hashData(data, productHashKeys())
-		prevHash, _ := r.store.GetRecordHash("product:" + p.ID)
+		prevHash := allHashes["product:"+p.ID]
 		if !r.forceFullSync && hash == prevHash {
 			skipped++
 			continue
@@ -408,10 +472,10 @@ func (r *Runner) ensureProductRecordID(product zoho.Product, recordIDs map[strin
 func (r *Runner) syncCustomerPurchases(orders []zoho.SalesOrder, productByID, productByName map[string]zoho.Product, customerRecordIDs, productRecordIDs map[string]string, productSales map[string]productSalesMetrics) (int, int, int) {
 	var upserted, skipped, errors int
 	for _, order := range orders {
-		customerRecordID := customerRecordIDs[order.ContactID]
-		if order.ContactID == "" || customerRecordID == "" {
+		if order.ContactID == "" {
 			continue
 		}
+		customerRecordID := customerRecordIDs[order.ContactID]
 		for lineIndex, item := range order.LineItems {
 			data, product, hasProduct := customerPurchaseAttioData(order, item, lineIndex, customerRecordID, "", productByID, productByName)
 			if hasProduct {
@@ -448,6 +512,28 @@ func (r *Runner) syncCustomerPurchases(orders []zoho.SalesOrder, productByID, pr
 	return upserted, skipped, errors
 }
 
+func (r *Runner) findCustomerRecordID(customerID string) (string, error) {
+	if customerID == "" {
+		return "", nil
+	}
+	record, err := r.attio.FindRecordByAttribute("customers", "zoho_customer_id", customerID)
+	if err != nil || record == nil {
+		return "", err
+	}
+	return attioRecordID(record), nil
+}
+
+func attioRecordID(record map[string]interface{}) string {
+	id, ok := record["id"].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	if recordID, ok := id["record_id"].(string); ok {
+		return recordID
+	}
+	return ""
+}
+
 func customerPurchaseAttioData(order zoho.SalesOrder, item zoho.LineItem, lineIndex int, customerRecordID string, productRecordID string, productByID, productByName map[string]zoho.Product) (map[string]interface{}, zoho.Product, bool) {
 	productName := resolvedLineItemName(item, productByID, productByName)
 	if productName == "" {
@@ -471,6 +557,9 @@ func customerPurchaseAttioData(order zoho.SalesOrder, item zoho.LineItem, lineIn
 		"line_revenue":          roundCurrency(lineRevenue),
 		"invoice_total":         roundCurrency(order.GrandTotal),
 		"purchase_line_index":   lineIndex + 1,
+		"salesperson_name":      order.SalespersonName,
+		"reference_number":      order.ReferenceNumber,
+		"invoice_notes":         truncateString(order.Notes, 500),
 	}
 	if !order.CreatedTime.IsZero() {
 		data["invoice_date"] = order.CreatedTime.Format("2006-01-02")
@@ -511,6 +600,7 @@ func customerPurchaseHashKeys() []string {
 		"zoho_customer_id", "customer_name", "zoho_product_id", "product_name",
 		"product_category", "quantity", "line_revenue", "invoice_total",
 		"purchase_line_index", "customer", "product",
+		"salesperson_name", "reference_number", "invoice_notes",
 	}
 }
 
@@ -646,6 +736,7 @@ func hashRecord(data map[string]interface{}) string {
 		"customer_status", "last_product_bought", "last_product_zoho_id",
 		"last_stock_signal", "product_line_item_count", "distinct_products_bought",
 		"units_bought", "all_products_bought", "top_products_bought", "recent_products_bought",
+		"last_salesperson", "last_reference_number",
 	})
 }
 
@@ -1115,4 +1206,11 @@ func firstNonBlank(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func truncateString(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…"
 }

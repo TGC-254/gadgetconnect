@@ -29,7 +29,7 @@ func TestMessageBuilderActiveUpsellWithProductName(t *testing.T) {
 		LastProductPurchased: "iPhone 13",
 	}).Body
 
-	if !strings.Contains(got, "thanks for buying the iPhone 13") {
+	if !strings.Contains(got, "match iPhone 13") {
 		t.Fatalf("Active upsell message = %q", got)
 	}
 }

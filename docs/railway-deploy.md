@@ -33,6 +33,8 @@ WHATSAPP_TEMPLATE_PARAM_KEYS=name
 TWILIO_ACCOUNT_SID=
 TWILIO_AUTH_TOKEN=
 TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
+TWILIO_CONTENT_SID=
+TWILIO_CONTENT_SIDS=
 TWILIO_WEBHOOK_AUTH_TOKEN=
 VAPI_API_KEY=
 VAPI_WEBHOOK_SECRET=
@@ -162,3 +164,5 @@ For local work, either set `DATABASE_URL` to Neon or leave it blank to use the S
 source .env.local
 go run ./cmd/server
 ```
+
+For Twilio Content API template sends, prefer `TWILIO_CONTENT_SIDS` as a JSON object keyed by workflow, for example `{"risk_customer_recovery":"HX..."}`. `TWILIO_CONTENT_SID` remains a single-template fallback for local smoke tests. The app fills `ContentVariables` from customer/workflow data at send time.

@@ -12,6 +12,8 @@ func TestClassifyReply(t *testing.T) {
 		{name: "opt out", body: "stop", want: IntentOptOut},
 		{name: "product charger", body: "I need a charger", want: IntentProductCategoryRequest, category: "charger"},
 		{name: "product iphone", body: "how much is iPhone 13", want: IntentProductCategoryRequest, category: "iphone"},
+		{name: "product mac", body: "I would like to buy a Mac", want: IntentProductCategoryRequest, category: "mac"},
+		{name: "generic buying intent", body: "I would like to buy something", want: IntentBuyingIntent},
 		{name: "support", body: "my phone is not working", want: IntentSupportIssue},
 		{name: "unknown", body: "random text", want: IntentUnknown},
 	}

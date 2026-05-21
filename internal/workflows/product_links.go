@@ -43,6 +43,10 @@ func CanonicalCategory(value string) string {
 		return "earbuds"
 	case strings.Contains(normalized, "iphone"):
 		return "iphone"
+	case strings.Contains(normalized, "macbook") || strings.Contains(normalized, "mac book") || strings.Contains(normalized, "mac"):
+		return "mac"
+	case strings.Contains(normalized, "laptop"):
+		return "laptop"
 	case strings.Contains(normalized, "samsung"):
 		return "samsung"
 	case strings.Contains(normalized, "accessor"):

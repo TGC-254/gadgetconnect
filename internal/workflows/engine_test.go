@@ -99,6 +99,114 @@ func TestHandleSegmentChangedSendsRiskyMessage(t *testing.T) {
 	}
 }
 
+func TestHandleSegmentChangedUsesConfiguredTwilioContentTemplate(t *testing.T) {
+	sender := &fakeSender{}
+	engine := NewEngine(sender, nil, audit.NewMemoryMessageStore(), idempotency.NewMemoryStore(), EngineConfig{
+		AppBaseURL: "https://example.com",
+		TwilioContentSIDs: map[string]string{
+			WorkflowRiskCustomerRecovery: "HXb5b62575e6e4ff6129ad7c8efe1f983e",
+		},
+	}, nil)
+
+	result, err := engine.HandleSegmentChanged(context.Background(), SegmentChangedEvent{
+		EventType:  "record.updated",
+		RecordID:   "rec_123",
+		OldSegment: "Active",
+		NewSegment: "Risky",
+		Customer: attio.Customer{
+			RecordID:        "rec_123",
+			Name:            "Brian",
+			Phone:           "0712345678",
+			OptedInWhatsApp: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "sent" {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(sender.messages) != 1 {
+		t.Fatalf("sent messages = %d, want 1", len(sender.messages))
+	}
+	if sender.messages[0].TemplateID != "HXb5b62575e6e4ff6129ad7c8efe1f983e" {
+		t.Fatalf("TemplateID = %q", sender.messages[0].TemplateID)
+	}
+	if sender.messages[0].Variables["1"] != "Brian" {
+		t.Fatalf("Variables = %+v", sender.messages[0].Variables)
+	}
+	if sender.messages[0].Variables["2"] != "accessories" {
+		t.Fatalf("Variables = %+v", sender.messages[0].Variables)
+	}
+}
+
+func TestHandleSegmentChangedAddsProductLinkVariables(t *testing.T) {
+	sender := &fakeSender{}
+	engine := NewEngine(sender, nil, audit.NewMemoryMessageStore(), idempotency.NewMemoryStore(), EngineConfig{
+		TwilioContentSIDs: map[string]string{
+			WorkflowActiveCustomerUpsell: "HXactive",
+		},
+	}, nil)
+
+	_, err := engine.HandleSegmentChanged(context.Background(), SegmentChangedEvent{
+		EventType:  "record.updated",
+		RecordID:   "rec_123",
+		OldSegment: "Risky",
+		NewSegment: "Active",
+		Customer: attio.Customer{
+			RecordID:             "rec_123",
+			Name:                 "Brian",
+			Phone:                "0712345678",
+			OptedInWhatsApp:      true,
+			LastProductPurchased: "iPhone 13",
+			PreferredCategory:    "screen protector",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.messages) != 1 {
+		t.Fatalf("sent messages = %d, want 1", len(sender.messages))
+	}
+	if sender.messages[0].Variables["2"] != "iPhone 13" {
+		t.Fatalf("Variables = %+v", sender.messages[0].Variables)
+	}
+	if sender.messages[0].Variables["3"] != "screen+protector" {
+		t.Fatalf("Variables = %+v", sender.messages[0].Variables)
+	}
+}
+
+func TestHandleSegmentChangedAddsWelcomeLinkVariable(t *testing.T) {
+	sender := &fakeSender{}
+	engine := NewEngine(sender, nil, audit.NewMemoryMessageStore(), idempotency.NewMemoryStore(), EngineConfig{
+		TwilioContentSIDs: map[string]string{
+			workflowNewCustomerWelcome: "HXnew",
+		},
+	}, nil)
+
+	_, err := engine.HandleSegmentChanged(context.Background(), SegmentChangedEvent{
+		EventType:  "record.updated",
+		RecordID:   "rec_123",
+		OldSegment: "Prospect",
+		NewSegment: "New",
+		Customer: attio.Customer{
+			RecordID:        "rec_123",
+			Name:            "Brian",
+			Phone:           "0712345678",
+			OptedInWhatsApp: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.messages) != 1 {
+		t.Fatalf("sent messages = %d, want 1", len(sender.messages))
+	}
+	if sender.messages[0].Variables["1"] != "Brian" || sender.messages[0].Variables["2"] != "accessories" {
+		t.Fatalf("Variables = %+v", sender.messages[0].Variables)
+	}
+}
+
 func TestHandleSegmentChangedSkipsIneligibleEvents(t *testing.T) {
 	tests := []SegmentChangedEvent{
 		{OldSegment: "Risky", NewSegment: "Risky", Customer: attio.Customer{OptedInWhatsApp: true, Phone: "0712345678"}},

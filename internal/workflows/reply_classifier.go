@@ -66,8 +66,12 @@ func ClassifyReply(body string) ReplyIntent {
 		"available",
 		"how much",
 		"price",
+		"buy",
+		"purchase",
+		"order",
 		"do you have",
 		"i need",
+		"i would like",
 		"nataka",
 	) {
 		return ReplyIntent{Type: IntentBuyingIntent}

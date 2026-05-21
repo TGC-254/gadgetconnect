@@ -38,6 +38,8 @@ type Config struct {
 	TwilioAccountSID           string
 	TwilioAuthToken            string
 	TwilioWhatsAppFrom         string
+	TwilioContentSID           string
+	TwilioContentSIDs          map[string]string
 	TwilioStatusCallbackURL    string
 	AppBaseURL                 string
 	WhatsAppDefaultCountryCode string
@@ -99,6 +101,8 @@ func NewServer(runner *syncsvc.Runner, store state.StateStore, attioClient *atti
 		workflows.EngineConfig{
 			AppBaseURL:        cfg.AppBaseURL,
 			StatusCallbackURL: cfg.TwilioStatusCallbackURL,
+			TwilioContentSID:  cfg.TwilioContentSID,
+			TwilioContentSIDs: cfg.TwilioContentSIDs,
 		},
 		log.Default(),
 	)

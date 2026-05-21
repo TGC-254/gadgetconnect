@@ -101,20 +101,32 @@ func (s *TwilioSender) SendWhatsApp(ctx context.Context, msg WhatsAppMessage) (*
 		return nil, fmt.Errorf("recipient WhatsApp number is invalid: %w", err)
 	}
 	body := strings.TrimSpace(msg.Body)
-	if body == "" {
-		return nil, fmt.Errorf("message body is required")
+	contentSID, contentVariables := s.contentTemplate(msg)
+	if body == "" && contentSID == "" {
+		return nil, fmt.Errorf("message body or twilio content sid is required")
 	}
 
 	form := url.Values{
 		"From": {s.whatsappFrom},
 		"To":   {to},
-		"Body": {body},
+	}
+	if contentSID != "" {
+		form.Set("ContentSid", contentSID)
+		if len(contentVariables) > 0 {
+			encoded, err := json.Marshal(contentVariables)
+			if err != nil {
+				return nil, fmt.Errorf("marshalling twilio content variables: %w", err)
+			}
+			form.Set("ContentVariables", string(encoded))
+		}
+	} else {
+		form.Set("Body", body)
+		if mediaURL := strings.TrimSpace(msg.MediaURL); mediaURL != "" && ValidMediaURL(mediaURL) {
+			form.Set("MediaUrl", mediaURL)
+		}
 	}
 	if callback := strings.TrimSpace(msg.StatusCallbackURL); callback != "" {
 		form.Set("StatusCallback", callback)
-	}
-	if mediaURL := strings.TrimSpace(msg.MediaURL); mediaURL != "" && ValidMediaURL(mediaURL) {
-		form.Set("MediaUrl", mediaURL)
 	}
 
 	endpoint := fmt.Sprintf("%s/Accounts/%s/Messages.json", s.apiBase, url.PathEscape(s.accountSID))
@@ -152,6 +164,31 @@ func (s *TwilioSender) SendWhatsApp(ctx context.Context, msg WhatsAppMessage) (*
 		To:           result.To,
 		ErrorMessage: result.Error,
 	}, nil
+}
+
+func (s *TwilioSender) contentTemplate(msg WhatsAppMessage) (string, map[string]string) {
+	if contentSID := strings.TrimSpace(msg.TemplateID); contentSID != "" {
+		return contentSID, cleanContentVariables(msg.Variables)
+	}
+	return "", nil
+}
+
+func cleanContentVariables(values map[string]string) map[string]string {
+	if len(values) == 0 {
+		return nil
+	}
+	cleaned := make(map[string]string, len(values))
+	for key, value := range values {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		cleaned[key] = strings.TrimSpace(value)
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	return cleaned
 }
 
 func ValidMediaURL(value string) bool {

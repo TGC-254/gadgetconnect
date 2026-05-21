@@ -16,12 +16,172 @@ Flow:
 export TWILIO_ACCOUNT_SID="ACxxx"
 export TWILIO_AUTH_TOKEN="xxx"
 export TWILIO_WHATSAPP_FROM="whatsapp:+14155238886"
+export TWILIO_CONTENT_SIDS='{"risk_customer_recovery":"HXxxx"}'
 export ATTIO_WEBHOOK_SECRET="dev-secret"
 export ATTIO_API_KEY="attio_xxx"
 export APP_BASE_URL="https://your-ngrok-url.ngrok-free.app"
 ```
 
 For production, `TWILIO_WHATSAPP_FROM` must be the approved Twilio WhatsApp sender.
+Set `TWILIO_CONTENT_SIDS` when starting outbound WhatsApp conversations with Twilio approved templates. The backend selects the template by workflow key and fills variables from customer/workflow data.
+
+## Twilio content templates
+
+Create these templates in Twilio Content Template Builder as **Call to action** templates. The backend sends the matching `HX...` SID and fills the variables. Use the button URLs exactly as shown so the variable indexes match the code.
+
+When Twilio opens **Add sample to variable**, enter the sample value for that one variable only. Do not paste the JSON object into a single field. For example, `Sample for: {{1}}` should be `Brian`, and `Sample for: {{2}}` should be `accessories`.
+
+### risk_customer_recovery
+
+Body:
+
+```text
+Hi {{1}}, checking in from Gadget Connect. Need help choosing a charger, case, screen protector, or replacement accessory?
+```
+
+Button:
+
+```text
+Type: URL
+Text: Browse options
+URL: https://gadgetconnect.co.ke/?s={{2}}
+```
+
+Sample variables:
+
+```json
+{"1":"Brian","2":"accessories"}
+```
+
+Twilio sample fields:
+
+```text
+{{1}} = Brian
+{{2}} = accessories
+```
+
+### lapsed_customer_reactivation
+
+Body:
+
+```text
+Hi {{1}}, it's been a while since your last Gadget Connect purchase. We have new phone deals and accessories available for you.
+```
+
+Button:
+
+```text
+Type: URL
+Text: See what's new
+URL: https://gadgetconnect.co.ke/?s={{2}}
+```
+
+Sample variables:
+
+```json
+{"1":"Brian","2":"accessories"}
+```
+
+Twilio sample fields:
+
+```text
+{{1}} = Brian
+{{2}} = accessories
+```
+
+### active_customer_upsell
+
+Body:
+
+```text
+Hi {{1}}, thanks for shopping with Gadget Connect. We can recommend cases, screen protectors, chargers, and earbuds that match {{2}}.
+```
+
+Button:
+
+```text
+Type: URL
+Text: View matches
+URL: https://gadgetconnect.co.ke/?s={{3}}
+```
+
+Sample variables:
+
+```json
+{"1":"Brian","2":"iPhone 13","3":"screen+protector"}
+```
+
+Twilio sample fields:
+
+```text
+{{1}} = Brian
+{{2}} = iPhone 13
+{{3}} = screen+protector
+```
+
+### new_customer_welcome
+
+Body:
+
+```text
+Hi {{1}}, welcome to Gadget Connect. We can help with phones, accessories, repairs, and recommendations. Reply here if you need anything.
+```
+
+Button:
+
+```text
+Type: URL
+Text: Visit store
+URL: https://gadgetconnect.co.ke/?s={{2}}
+```
+
+Sample variables:
+
+```json
+{"1":"Brian","2":"accessories"}
+```
+
+Twilio sample fields:
+
+```text
+{{1}} = Brian
+{{2}} = accessories
+```
+
+### vip_customer_assistance
+
+Body:
+
+```text
+Hi {{1}}, this is Gadget Connect. We'd be happy to help you with priority recommendations, accessories, or support whenever you need.
+```
+
+Button:
+
+```text
+Type: URL
+Text: Browse picks
+URL: https://gadgetconnect.co.ke/?s={{2}}
+```
+
+Sample variables:
+
+```json
+{"1":"Brian","2":"accessories"}
+```
+
+Twilio sample fields:
+
+```text
+{{1}} = Brian
+{{2}} = accessories
+```
+
+After approval, configure the SIDs:
+
+```sh
+export TWILIO_CONTENT_SIDS='{"risk_customer_recovery":"HX...","lapsed_customer_reactivation":"HX...","active_customer_upsell":"HX...","new_customer_welcome":"HX...","vip_customer_assistance":"HX..."}'
+```
 
 Optional:
 

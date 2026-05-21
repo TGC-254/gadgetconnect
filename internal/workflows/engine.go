@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/url"
 	"strings"
 	"time"
 
@@ -25,6 +26,8 @@ const (
 type EngineConfig struct {
 	AppBaseURL        string
 	StatusCallbackURL string
+	TwilioContentSID  string
+	TwilioContentSIDs map[string]string
 }
 
 type WorkflowEngine struct {
@@ -102,11 +105,12 @@ func (e *WorkflowEngine) HandleSegmentChanged(ctx context.Context, event Segment
 	}
 
 	template := e.messages.WorkflowMessage(workflowKey, customer)
+	contentSID, contentVariables := e.startConversationContentTemplate(template, customer)
 	sendResult, err := e.send(ctx, whatsapp.WhatsAppMessage{
 		To:                phone,
 		Body:              template.Body,
-		TemplateID:        template.TemplateID,
-		Variables:         template.Variables,
+		TemplateID:        contentSID,
+		Variables:         contentVariables,
 		StatusCallbackURL: e.statusCallbackURL(),
 	})
 	if err != nil {
@@ -418,6 +422,68 @@ func (e *WorkflowEngine) statusCallbackURL() string {
 		return ""
 	}
 	return base + "/webhooks/twilio/whatsapp-status"
+}
+
+func (e *WorkflowEngine) startConversationContentTemplate(template whatsapp.MessageTemplate, customer attio.Customer) (string, map[string]string) {
+	variables := e.startConversationVariables(template, customer)
+	if contentSID := strings.TrimSpace(template.TemplateID); contentSID != "" {
+		return contentSID, variables
+	}
+	if contentSID := strings.TrimSpace(e.config.TwilioContentSIDs[template.Key]); contentSID != "" {
+		return contentSID, variables
+	}
+	if contentSID := strings.TrimSpace(e.config.TwilioContentSID); contentSID != "" {
+		return contentSID, variables
+	}
+	return "", variables
+}
+
+func (e *WorkflowEngine) startConversationVariables(template whatsapp.MessageTemplate, customer attio.Customer) map[string]string {
+	variables := copyStringMap(template.Variables)
+	if variables == nil {
+		variables = map[string]string{}
+	}
+	switch template.Key {
+	case WorkflowRiskCustomerRecovery, WorkflowLapsedCustomerReactivation, workflowNewCustomerWelcome, workflowVIPAssistance:
+		setVariable(variables, "2", productSearchQuery(customer))
+	case WorkflowActiveCustomerUpsell:
+		setVariable(variables, "2", productLabel(customer))
+		setVariable(variables, "3", productSearchQuery(customer))
+	}
+	return variables
+}
+
+func productLabel(customer attio.Customer) string {
+	if product := strings.TrimSpace(customer.LastProductPurchased); product != "" {
+		return product
+	}
+	return "your device"
+}
+
+func productSearchQuery(customer attio.Customer) string {
+	category := CanonicalCategory(firstNonBlank(customer.PreferredCategory, customer.LastProductPurchased))
+	if category == "" {
+		category = "accessories"
+	}
+	return url.QueryEscape(category)
+}
+
+func setVariable(values map[string]string, key, value string) {
+	if len(values) == 0 || strings.TrimSpace(key) == "" {
+		return
+	}
+	values[key] = strings.TrimSpace(value)
+}
+
+func copyStringMap(values map[string]string) map[string]string {
+	if len(values) == 0 {
+		return nil
+	}
+	copied := make(map[string]string, len(values))
+	for key, value := range values {
+		copied[key] = value
+	}
+	return copied
 }
 
 func (e *WorkflowEngine) addNote(ctx context.Context, recordID, note string) {

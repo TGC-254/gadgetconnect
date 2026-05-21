@@ -91,6 +91,68 @@ func TestTwilioSenderSendsExpectedFormPayload(t *testing.T) {
 	}
 }
 
+func TestTwilioSenderSendsContentTemplatePayload(t *testing.T) {
+	var gotForm url.Values
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotForm, err = url.ParseQuery(string(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{
+			StatusCode: http.StatusCreated,
+			Body:       io.NopCloser(strings.NewReader(`{"sid":"MM123","status":"queued","to":"whatsapp:+254712345678"}`)),
+		}, nil
+	})}
+
+	sender, err := NewTwilioSender(TwilioSenderConfig{
+		AccountSID:   "AC123",
+		AuthToken:    "secret",
+		WhatsAppFrom: "whatsapp:+14155238886",
+		APIBase:      "https://twilio.test",
+		HTTPClient:   httpClient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := sender.SendWhatsApp(context.Background(), WhatsAppMessage{
+		To:         "+254712345678",
+		TemplateID: "HXb5b62575e6e4ff6129ad7c8efe1f983e",
+		Variables: map[string]string{
+			"1": "12/1",
+			"2": "3pm",
+		},
+		StatusCallbackURL: "https://example.com/webhooks/twilio/whatsapp-status",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if gotForm.Get("ContentSid") != "HXb5b62575e6e4ff6129ad7c8efe1f983e" {
+		t.Fatalf("ContentSid = %q", gotForm.Get("ContentSid"))
+	}
+	if gotForm.Get("Body") != "" {
+		t.Fatalf("Body = %q, want omitted for content template", gotForm.Get("Body"))
+	}
+	var variables map[string]string
+	if err := json.Unmarshal([]byte(gotForm.Get("ContentVariables")), &variables); err != nil {
+		t.Fatal(err)
+	}
+	if variables["1"] != "12/1" || variables["2"] != "3pm" {
+		t.Fatalf("ContentVariables = %+v", variables)
+	}
+	if gotForm.Get("StatusCallback") != "https://example.com/webhooks/twilio/whatsapp-status" {
+		t.Fatalf("StatusCallback = %q", gotForm.Get("StatusCallback"))
+	}
+	if result.MessageSID != "MM123" || result.Status != "queued" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
 func TestTwilioSenderSkipsInvalidMediaURL(t *testing.T) {
 	var gotForm url.Values
 	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {

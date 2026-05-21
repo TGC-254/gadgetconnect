@@ -22,40 +22,35 @@ func NewMessageBuilder() MessageBuilder {
 func (MessageBuilder) WorkflowMessage(workflowKey string, customer attio.Customer) MessageTemplate {
 	name := firstName(customer.Name)
 	product := strings.TrimSpace(customer.LastProductPurchased)
+	productLabel := product
+	if productLabel == "" {
+		productLabel = "your device"
+	}
 
 	switch workflowKey {
 	case "risk_customer_recovery":
 		return MessageTemplate{
 			Key:  workflowKey,
-			Body: "Hi " + name + ", checking in from Gadget Connect. Do you need help with your device, charger, case, screen protector, or replacement accessories?",
+			Body: "Hi " + name + ", checking in from Gadget Connect. Need help choosing a charger, case, screen protector, or replacement accessory?",
 			Variables: map[string]string{
-				"name": name,
+				"1": name,
 			},
 		}
 	case "lapsed_customer_reactivation":
 		return MessageTemplate{
 			Key:  workflowKey,
-			Body: "Hi " + name + ", it's been a while since your last Gadget Connect purchase. We have new phone deals and accessories available. Would you like a quick recommendation?",
+			Body: "Hi " + name + ", it's been a while since your last Gadget Connect purchase. We have new phone deals and accessories available for you.",
 			Variables: map[string]string{
-				"name": name,
+				"1": name,
 			},
 		}
 	case "active_customer_upsell":
-		if product != "" {
-			return MessageTemplate{
-				Key:  workflowKey,
-				Body: "Hi " + name + ", thanks for buying the " + product + " from Gadget Connect. We have matching cases, screen protectors, and fast chargers available. Would you like options?",
-				Variables: map[string]string{
-					"name":         name,
-					"product_name": product,
-				},
-			}
-		}
 		return MessageTemplate{
 			Key:  workflowKey,
-			Body: "Hi " + name + ", thanks for shopping with Gadget Connect. Would you like us to recommend a case, screen protector, charger, or earbuds that match your device?",
+			Body: "Hi " + name + ", thanks for shopping with Gadget Connect. We can recommend cases, screen protectors, chargers, and earbuds that match " + productLabel + ".",
 			Variables: map[string]string{
-				"name": name,
+				"1": name,
+				"2": productLabel,
 			},
 		}
 	case "new_customer_welcome":
@@ -63,7 +58,7 @@ func (MessageBuilder) WorkflowMessage(workflowKey string, customer attio.Custome
 			Key:  workflowKey,
 			Body: "Hi " + name + ", welcome to Gadget Connect. We can help with phones, accessories, repairs, and recommendations. Reply here if you need anything.",
 			Variables: map[string]string{
-				"name": name,
+				"1": name,
 			},
 		}
 	case "vip_customer_assistance":
@@ -71,7 +66,7 @@ func (MessageBuilder) WorkflowMessage(workflowKey string, customer attio.Custome
 			Key:  workflowKey,
 			Body: "Hi " + name + ", this is Gadget Connect. We'd be happy to help you with priority recommendations, accessories, or support whenever you need.",
 			Variables: map[string]string{
-				"name": name,
+				"1": name,
 			},
 		}
 	default:
@@ -79,7 +74,7 @@ func (MessageBuilder) WorkflowMessage(workflowKey string, customer attio.Custome
 			Key:  workflowKey,
 			Body: "Hi " + name + ", this is Gadget Connect. Reply here if you need help with phones, accessories, repairs, or recommendations.",
 			Variables: map[string]string{
-				"name": name,
+				"1": name,
 			},
 		}
 	}
@@ -128,6 +123,10 @@ func pluralCategory(category string) string {
 		return "iPhone options"
 	case "samsung":
 		return "Samsung options"
+	case "mac":
+		return "Mac options"
+	case "laptop":
+		return "laptops"
 	case "phone":
 		return "phones"
 	default:

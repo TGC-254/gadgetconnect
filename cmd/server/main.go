@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"log"
 	"net/http"
 	"os"
@@ -78,6 +79,8 @@ func main() {
 		TwilioAccountSID:               cfg.twilioAccountSID,
 		TwilioAuthToken:                cfg.twilioAuthToken,
 		TwilioWhatsAppFrom:             cfg.twilioWhatsAppFrom,
+		TwilioContentSID:               cfg.twilioContentSID,
+		TwilioContentSIDs:              cfg.twilioContentSIDs,
 		TwilioStatusCallbackURL:        cfg.twilioStatusCallbackURL,
 		AppBaseURL:                     cfg.appBaseURL,
 		WhatsAppDefaultCountryCode:     cfg.whatsappDefaultCountryCode,
@@ -117,6 +120,8 @@ type config struct {
 	twilioAccountSID               string
 	twilioAuthToken                string
 	twilioWhatsAppFrom             string
+	twilioContentSID               string
+	twilioContentSIDs              map[string]string
 	twilioWebhookAuthToken         string
 	twilioInboundWebhookSecret     string
 	twilioStatusCallbackURL        string
@@ -148,6 +153,8 @@ func loadConfig() config {
 		twilioAccountSID:               requireEnv("TWILIO_ACCOUNT_SID"),
 		twilioAuthToken:                requireEnv("TWILIO_AUTH_TOKEN"),
 		twilioWhatsAppFrom:             requireEnv("TWILIO_WHATSAPP_FROM"),
+		twilioContentSID:               os.Getenv("TWILIO_CONTENT_SID"),
+		twilioContentSIDs:              envJSONMap("TWILIO_CONTENT_SIDS"),
 		twilioWebhookAuthToken:         envDefault("TWILIO_WEBHOOK_AUTH_TOKEN", os.Getenv("TWILIO_AUTH_TOKEN")),
 		twilioInboundWebhookSecret:     os.Getenv("TWILIO_INBOUND_WEBHOOK_SECRET"),
 		twilioStatusCallbackURL:        os.Getenv("TWILIO_STATUS_CALLBACK_URL"),
@@ -160,6 +167,18 @@ func loadConfig() config {
 		vapiPhoneNumberID:              os.Getenv("VAPI_PHONE_NUMBER_ID"),
 		vapiCustomerJoinTimeoutSeconds: envInt("VAPI_CUSTOMER_JOIN_TIMEOUT_SECONDS", 60),
 	}
+}
+
+func envJSONMap(key string) map[string]string {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return nil
+	}
+	var values map[string]string
+	if err := json.Unmarshal([]byte(val), &values); err != nil {
+		log.Fatalf("Invalid JSON object for %s: %v", key, err)
+	}
+	return values
 }
 
 func requireEnv(key string) string {

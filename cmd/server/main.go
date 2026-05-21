@@ -60,8 +60,8 @@ func main() {
 	if cfg.webAdminToken == "" {
 		log.Println("WARNING: WEB_ADMIN_TOKEN is not set — POST /sync is unprotected and anyone can trigger syncs")
 	}
-	if cfg.attioWebhookToken == "" {
-		log.Println("WARNING: ATTIO_WEBHOOK_TOKEN is not set — Attio webhook endpoints are unprotected")
+	if cfg.attioWebhookSecret == "" {
+		log.Println("WARNING: ATTIO_WEBHOOK_SECRET is not set — Attio webhook endpoints are unprotected")
 	}
 	if cfg.twilioWebhookAuthToken == "" {
 		log.Println("WARNING: TWILIO_WEBHOOK_AUTH_TOKEN/TWILIO_AUTH_TOKEN is not set — /webhooks/twilio/whatsapp signature validation is disabled")
@@ -71,8 +71,16 @@ func main() {
 	server := web.NewServer(runner, store, attioClient, twilioClient, zohoClient, web.Config{
 		AdminToken:                     cfg.webAdminToken,
 		AttioWebhookToken:              cfg.attioWebhookToken,
+		AttioWebhookSecret:             cfg.attioWebhookSecret,
 		CustomerActionObject:           cfg.customerActionObject,
 		TwilioWebhookAuthToken:         cfg.twilioWebhookAuthToken,
+		TwilioInboundWebhookSecret:     cfg.twilioInboundWebhookSecret,
+		TwilioAccountSID:               cfg.twilioAccountSID,
+		TwilioAuthToken:                cfg.twilioAuthToken,
+		TwilioWhatsAppFrom:             cfg.twilioWhatsAppFrom,
+		TwilioStatusCallbackURL:        cfg.twilioStatusCallbackURL,
+		AppBaseURL:                     cfg.appBaseURL,
+		WhatsAppDefaultCountryCode:     cfg.whatsappDefaultCountryCode,
 		VapiAPIKey:                     cfg.vapiAPIKey,
 		VapiWebhookSecret:              cfg.vapiWebhookSecret,
 		VapiAssistantID:                cfg.vapiAssistantID,
@@ -99,6 +107,7 @@ type config struct {
 	zohoRefreshToken               string
 	zohoOrgID                      string
 	attioAPIKey                    string
+	attioWebhookSecret             string
 	lowStockThreshold              int
 	forceFullSync                  bool
 	databaseURL                    string
@@ -109,6 +118,10 @@ type config struct {
 	twilioAuthToken                string
 	twilioWhatsAppFrom             string
 	twilioWebhookAuthToken         string
+	twilioInboundWebhookSecret     string
+	twilioStatusCallbackURL        string
+	appBaseURL                     string
+	whatsappDefaultCountryCode     string
 	customerActionObject           string
 	vapiAPIKey                     string
 	vapiWebhookSecret              string
@@ -125,16 +138,21 @@ func loadConfig() config {
 		zohoRefreshToken:               requireEnv("ZOHO_REFRESH_TOKEN"),
 		zohoOrgID:                      os.Getenv("ZOHO_ORG_ID"),
 		attioAPIKey:                    requireEnv("ATTIO_API_KEY"),
+		attioWebhookSecret:             requireEnvAny("ATTIO_WEBHOOK_SECRET", "ATTIO_WEBHOOK_TOKEN"),
 		lowStockThreshold:              envInt("LOW_STOCK_THRESHOLD", 10),
 		forceFullSync:                  envBool("FORCE_FULL_SYNC", false),
 		databaseURL:                    os.Getenv("DATABASE_URL"),
 		stateDBPath:                    envDefault("STATE_DB_PATH", "./sync_state.db"),
 		webAdminToken:                  os.Getenv("WEB_ADMIN_TOKEN"),
-		attioWebhookToken:              os.Getenv("ATTIO_WEBHOOK_TOKEN"),
-		twilioAccountSID:               os.Getenv("TWILIO_ACCOUNT_SID"),
-		twilioAuthToken:                os.Getenv("TWILIO_AUTH_TOKEN"),
-		twilioWhatsAppFrom:             os.Getenv("TWILIO_WHATSAPP_FROM"),
+		attioWebhookToken:              envDefault("ATTIO_WEBHOOK_TOKEN", os.Getenv("ATTIO_WEBHOOK_SECRET")),
+		twilioAccountSID:               requireEnv("TWILIO_ACCOUNT_SID"),
+		twilioAuthToken:                requireEnv("TWILIO_AUTH_TOKEN"),
+		twilioWhatsAppFrom:             requireEnv("TWILIO_WHATSAPP_FROM"),
 		twilioWebhookAuthToken:         envDefault("TWILIO_WEBHOOK_AUTH_TOKEN", os.Getenv("TWILIO_AUTH_TOKEN")),
+		twilioInboundWebhookSecret:     os.Getenv("TWILIO_INBOUND_WEBHOOK_SECRET"),
+		twilioStatusCallbackURL:        os.Getenv("TWILIO_STATUS_CALLBACK_URL"),
+		appBaseURL:                     requireEnv("APP_BASE_URL"),
+		whatsappDefaultCountryCode:     envDefault("WHATSAPP_DEFAULT_COUNTRY_CODE", "KE"),
 		customerActionObject:           envDefault("ATTIO_CUSTOMER_ACTION_OBJECT", "customers"),
 		vapiAPIKey:                     os.Getenv("VAPI_API_KEY"),
 		vapiWebhookSecret:              os.Getenv("VAPI_WEBHOOK_SECRET"),
@@ -150,6 +168,16 @@ func requireEnv(key string) string {
 		log.Fatalf("Required environment variable %s is not set", key)
 	}
 	return val
+}
+
+func requireEnvAny(keys ...string) string {
+	for _, key := range keys {
+		if val := os.Getenv(key); val != "" {
+			return val
+		}
+	}
+	log.Fatalf("Required environment variable %s is not set", strings.Join(keys, " or "))
+	return ""
 }
 
 func envDefault(key, fallback string) string {

@@ -92,13 +92,45 @@ func migratePostgres(db *sql.DB) error {
 			orders_fetched     INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE TABLE IF NOT EXISTS whatsapp_messages (
-			id            BIGSERIAL PRIMARY KEY,
-			phone         TEXT NOT NULL,
-			template_name TEXT NOT NULL,
-			status        TEXT NOT NULL,
-			message_id    TEXT,
-			sent_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+			id                 BIGSERIAL PRIMARY KEY,
+			phone              TEXT NOT NULL,
+			template_name      TEXT NOT NULL,
+			status             TEXT NOT NULL,
+			message_id         TEXT,
+			sent_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+			attio_record_id    TEXT,
+			customer_name      TEXT,
+			direction          TEXT NOT NULL DEFAULT 'outbound',
+			body               TEXT,
+			media_url          TEXT,
+			workflow_key       TEXT,
+			segment            TEXT,
+			intent             TEXT,
+			twilio_message_sid TEXT,
+			error_message      TEXT,
+			created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+			updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+			delivered_at       TIMESTAMPTZ,
+			read_at            TIMESTAMPTZ
 		)`,
+		`CREATE TABLE IF NOT EXISTS processed_events (
+			event_key    TEXT PRIMARY KEY,
+			processed_at TIMESTAMPTZ NOT NULL
+		)`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS attio_record_id TEXT`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS customer_name TEXT`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS direction TEXT NOT NULL DEFAULT 'outbound'`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS body TEXT`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS media_url TEXT`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS workflow_key TEXT`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS segment TEXT`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS intent TEXT`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS twilio_message_sid TEXT`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS error_message TEXT`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now()`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ`,
+		`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -580,6 +612,193 @@ func (s *PostgresStore) GetRecentWhatsAppMessages(limit int) ([]WhatsAppMessage,
 	return msgs, rows.Err()
 }
 
+func (s *PostgresStore) RecordWhatsAppMessageLog(msg WhatsAppMessageLog) (int64, error) {
+	now := time.Now().UTC()
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = now
+	}
+	if msg.UpdatedAt.IsZero() {
+		msg.UpdatedAt = msg.CreatedAt
+	}
+	if msg.Direction == "" {
+		msg.Direction = "outbound"
+	}
+	if msg.Status == "" {
+		msg.Status = "received"
+	}
+	templateName := msg.WorkflowKey
+	if templateName == "" {
+		templateName = msg.Intent
+	}
+	if templateName == "" {
+		templateName = "whatsapp_crm"
+	}
+	messageID := firstNonBlankState(msg.MessageID, msg.TwilioMessageSID)
+
+	ctx, cancel := postgresContext()
+	defer cancel()
+	var id int64
+	err := s.db.QueryRowContext(ctx,
+		`INSERT INTO whatsapp_messages (
+			phone, template_name, status, message_id, sent_at,
+			attio_record_id, customer_name, direction, body, media_url,
+			workflow_key, segment, intent, twilio_message_sid, error_message,
+			created_at, updated_at, delivered_at, read_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+		RETURNING id`,
+		msg.Phone,
+		templateName,
+		msg.Status,
+		nullString(messageID),
+		msg.CreatedAt,
+		nullString(msg.AttioRecordID),
+		nullString(msg.CustomerName),
+		msg.Direction,
+		nullString(msg.Body),
+		nullString(msg.MediaURL),
+		nullString(msg.WorkflowKey),
+		nullString(msg.Segment),
+		nullString(msg.Intent),
+		nullString(msg.TwilioMessageSID),
+		nullString(msg.ErrorMessage),
+		msg.CreatedAt,
+		msg.UpdatedAt,
+		nullTime(msg.DeliveredAt),
+		nullTime(msg.ReadAt),
+	).Scan(&id)
+	return id, err
+}
+
+func (s *PostgresStore) UpdateWhatsAppMessageStatus(messageSID, status, errorMessage string, deliveredAt, readAt *time.Time) error {
+	if messageSID == "" {
+		return nil
+	}
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE whatsapp_messages
+		    SET status = COALESCE(NULLIF($1, ''), status),
+		        error_message = COALESCE(NULLIF($2, ''), error_message),
+		        delivered_at = COALESCE($3, delivered_at),
+		        read_at = COALESCE($4, read_at),
+		        updated_at = $5
+		  WHERE twilio_message_sid = $6 OR message_id = $6`,
+		status,
+		errorMessage,
+		nullableTimePtr(deliveredAt),
+		nullableTimePtr(readAt),
+		time.Now().UTC(),
+		messageSID,
+	)
+	return err
+}
+
+func (s *PostgresStore) FindWhatsAppMessageBySID(messageSID string) (*WhatsAppMessageLog, error) {
+	if messageSID == "" {
+		return nil, nil
+	}
+	ctx, cancel := postgresContext()
+	defer cancel()
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id,
+		        attio_record_id,
+		        customer_name,
+		        phone,
+		        direction,
+		        body,
+		        media_url,
+		        workflow_key,
+		        segment,
+		        intent,
+		        twilio_message_sid,
+		        message_id,
+		        status,
+		        error_message,
+		        created_at,
+		        updated_at,
+		        delivered_at,
+		        read_at
+		   FROM whatsapp_messages
+		  WHERE twilio_message_sid = $1 OR message_id = $1
+		  ORDER BY id DESC
+		  LIMIT 1`,
+		messageSID,
+	)
+	msg, err := scanPostgresWhatsAppMessageLog(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return msg, err
+}
+
+func (s *PostgresStore) LastOutboundWhatsAppSentAt(phone string, workflowKeys []string) (time.Time, error) {
+	ctx, cancel := postgresContext()
+	defer cancel()
+
+	var latest sql.NullTime
+	if len(workflowKeys) == 0 {
+		err := s.db.QueryRowContext(ctx,
+			`SELECT MAX(created_at)
+			   FROM whatsapp_messages
+			  WHERE phone = $1
+			    AND direction = 'outbound'
+			    AND status NOT IN ('failed', 'skipped')`,
+			phone,
+		).Scan(&latest)
+		if err != nil {
+			return time.Time{}, err
+		}
+	} else {
+		err := s.db.QueryRowContext(ctx,
+			`SELECT MAX(created_at)
+			   FROM whatsapp_messages
+			  WHERE phone = $1
+			    AND direction = 'outbound'
+			    AND status NOT IN ('failed', 'skipped')
+			    AND workflow_key = ANY($2::text[])`,
+			phone,
+			pq.Array(workflowKeys),
+		).Scan(&latest)
+		if err != nil {
+			return time.Time{}, err
+		}
+	}
+	if !latest.Valid {
+		return time.Time{}, nil
+	}
+	return latest.Time, nil
+}
+
+func (s *PostgresStore) HasProcessedEvent(key string, within time.Duration) (bool, error) {
+	if key == "" {
+		return false, nil
+	}
+	ctx, cancel := postgresContext()
+	defer cancel()
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM processed_events WHERE event_key = $1 AND processed_at >= $2`,
+		key,
+		time.Now().UTC().Add(-within),
+	).Scan(&count)
+	return count > 0, err
+}
+
+func (s *PostgresStore) MarkProcessedEvent(key string) error {
+	if key == "" {
+		return nil
+	}
+	ctx, cancel := postgresContext()
+	defer cancel()
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO processed_events (event_key, processed_at) VALUES ($1, $2)
+		 ON CONFLICT(event_key) DO UPDATE SET processed_at = excluded.processed_at`,
+		key,
+		time.Now().UTC(),
+	)
+	return err
+}
+
 func (s *PostgresStore) GetCustomerStatusCounts() (map[string]int, error) {
 	ctx, cancel := postgresContext()
 	defer cancel()
@@ -602,6 +821,56 @@ func (s *PostgresStore) GetCustomerStatusCounts() (map[string]int, error) {
 
 func (s *PostgresStore) Close() error {
 	return s.db.Close()
+}
+
+func scanPostgresWhatsAppMessageLog(row rowScanner) (*WhatsAppMessageLog, error) {
+	var msg WhatsAppMessageLog
+	var attioRecordID, customerName, body, mediaURL, workflowKey, segment, intent, twilioSID, messageID, errorMessage sql.NullString
+	var direction sql.NullString
+	var createdAt, updatedAt time.Time
+	var deliveredAt, readAt sql.NullTime
+	if err := row.Scan(
+		&msg.ID,
+		&attioRecordID,
+		&customerName,
+		&msg.Phone,
+		&direction,
+		&body,
+		&mediaURL,
+		&workflowKey,
+		&segment,
+		&intent,
+		&twilioSID,
+		&messageID,
+		&msg.Status,
+		&errorMessage,
+		&createdAt,
+		&updatedAt,
+		&deliveredAt,
+		&readAt,
+	); err != nil {
+		return nil, err
+	}
+	msg.AttioRecordID = attioRecordID.String
+	msg.CustomerName = customerName.String
+	msg.Direction = direction.String
+	msg.Body = body.String
+	msg.MediaURL = mediaURL.String
+	msg.WorkflowKey = workflowKey.String
+	msg.Segment = segment.String
+	msg.Intent = intent.String
+	msg.TwilioMessageSID = twilioSID.String
+	msg.MessageID = messageID.String
+	msg.ErrorMessage = errorMessage.String
+	msg.CreatedAt = createdAt
+	msg.UpdatedAt = updatedAt
+	if deliveredAt.Valid {
+		msg.DeliveredAt = deliveredAt.Time
+	}
+	if readAt.Valid {
+		msg.ReadAt = readAt.Time
+	}
+	return &msg, nil
 }
 
 func isUniqueViolation(err error) bool {

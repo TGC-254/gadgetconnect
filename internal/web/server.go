@@ -16,19 +16,31 @@ import (
 	"time"
 
 	"gadgetconnect/internal/attio"
+	"gadgetconnect/internal/audit"
+	"gadgetconnect/internal/idempotency"
 	"gadgetconnect/internal/state"
 	syncsvc "gadgetconnect/internal/sync"
 	"gadgetconnect/internal/twilio"
+	"gadgetconnect/internal/whatsapp"
+	"gadgetconnect/internal/workflows"
 	"gadgetconnect/internal/zoho"
 
 	"github.com/gin-gonic/gin"
 )
 
 type Config struct {
-	AdminToken             string
-	AttioWebhookToken      string
-	CustomerActionObject   string
-	TwilioWebhookAuthToken string
+	AdminToken                 string
+	AttioWebhookToken          string
+	AttioWebhookSecret         string
+	CustomerActionObject       string
+	TwilioWebhookAuthToken     string
+	TwilioInboundWebhookSecret string
+	TwilioAccountSID           string
+	TwilioAuthToken            string
+	TwilioWhatsAppFrom         string
+	TwilioStatusCallbackURL    string
+	AppBaseURL                 string
+	WhatsAppDefaultCountryCode string
 	// Vapi voice integration
 	VapiAPIKey                     string
 	VapiWebhookSecret              string
@@ -41,12 +53,13 @@ const dashboardCacheTTL = 2 * time.Minute
 const adminCookieName = "gadgetconnect_admin"
 
 type Server struct {
-	runner *syncsvc.Runner
-	store  state.StateStore
-	attio  *attio.Client
-	twilio *twilio.Client
-	zoho   *zoho.Client
-	config Config
+	runner   *syncsvc.Runner
+	store    state.StateStore
+	attio    *attio.Client
+	twilio   *twilio.Client
+	zoho     *zoho.Client
+	workflow *workflows.WorkflowEngine
+	config   Config
 
 	mu sync.Mutex
 
@@ -65,13 +78,39 @@ func NewServer(runner *syncsvc.Runner, store state.StateStore, attioClient *atti
 	if cfg.VapiCustomerJoinTimeoutSeconds > 60 {
 		cfg.VapiCustomerJoinTimeoutSeconds = 60
 	}
+	var sender whatsapp.WhatsAppSender
+	if cfg.TwilioAccountSID != "" || cfg.TwilioAuthToken != "" || cfg.TwilioWhatsAppFrom != "" {
+		twilioSender, err := whatsapp.NewTwilioSender(whatsapp.TwilioSenderConfig{
+			AccountSID:   cfg.TwilioAccountSID,
+			AuthToken:    cfg.TwilioAuthToken,
+			WhatsAppFrom: cfg.TwilioWhatsAppFrom,
+		})
+		if err != nil {
+			log.Printf("WhatsApp CRM Twilio sender disabled: %v", err)
+		} else {
+			sender = twilioSender
+		}
+	}
+	workflow := workflows.NewEngine(
+		sender,
+		attio.NewCRMService(attioClient, cfg.CustomerActionObject),
+		audit.NewStateMessageStore(store),
+		idempotency.NewStateStore(store),
+		workflows.EngineConfig{
+			AppBaseURL:        cfg.AppBaseURL,
+			StatusCallbackURL: cfg.TwilioStatusCallbackURL,
+		},
+		log.Default(),
+	)
+
 	return &Server{
-		runner: runner,
-		store:  store,
-		attio:  attioClient,
-		twilio: twilioClient,
-		zoho:   zohoClient,
-		config: cfg,
+		runner:   runner,
+		store:    store,
+		attio:    attioClient,
+		twilio:   twilioClient,
+		zoho:     zohoClient,
+		workflow: workflow,
+		config:   cfg,
 	}
 }
 
@@ -89,6 +128,9 @@ func (s *Server) Routes() http.Handler {
 	router.POST("/sync", s.handleStartSync)
 	router.POST("/customer-action-check", s.handleCustomerActionCheck)
 	router.POST("/webhooks/twilio/whatsapp", s.handleTwilioWhatsAppWebhook)
+	router.POST("/webhooks/attio/customer-segment", s.handleAttioCustomerSegmentWebhook)
+	router.POST("/webhooks/twilio/whatsapp-inbound", s.handleTwilioWhatsAppInboundWebhook)
+	router.POST("/webhooks/twilio/whatsapp-status", s.handleTwilioWhatsAppStatusWebhook)
 	// Voice / Vapi integration
 	router.POST("/voice/calls/enqueue", s.handleVoiceEnqueue)
 	router.POST("/voice/calls/simulate", s.handleVoiceSimulate)

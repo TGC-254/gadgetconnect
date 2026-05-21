@@ -28,18 +28,18 @@ type SyncRunStatus struct {
 
 // SyncSummaryData holds the results of a sync run for dashboard display.
 type SyncSummaryData struct {
-	RunID              int64  `json:"run_id"`
-	CustomersTotal     int    `json:"customers_total"`
-	CustomersUpserted  int    `json:"customers_upserted"`
-	CustomersUnchanged int    `json:"customers_unchanged"`
-	CustomerErrors     int    `json:"customer_errors"`
-	ProductsTotal      int    `json:"products_total"`
-	ProductsUpserted   int    `json:"products_upserted"`
-	ProductsUnchanged  int    `json:"products_unchanged"`
-	ProductErrors      int    `json:"product_errors"`
-	StockEvents        int    `json:"stock_events"`
-	ContactsFetched    int    `json:"contacts_fetched"`
-	OrdersFetched      int    `json:"orders_fetched"`
+	RunID              int64 `json:"run_id"`
+	CustomersTotal     int   `json:"customers_total"`
+	CustomersUpserted  int   `json:"customers_upserted"`
+	CustomersUnchanged int   `json:"customers_unchanged"`
+	CustomerErrors     int   `json:"customer_errors"`
+	ProductsTotal      int   `json:"products_total"`
+	ProductsUpserted   int   `json:"products_upserted"`
+	ProductsUnchanged  int   `json:"products_unchanged"`
+	ProductErrors      int   `json:"product_errors"`
+	StockEvents        int   `json:"stock_events"`
+	ContactsFetched    int   `json:"contacts_fetched"`
+	OrdersFetched      int   `json:"orders_fetched"`
 }
 
 // WhatsAppMessage records a sent WhatsApp message for reach tracking.
@@ -50,6 +50,29 @@ type WhatsAppMessage struct {
 	Status       string    `json:"status"`
 	MessageID    string    `json:"message_id"`
 	SentAt       time.Time `json:"sent_at"`
+}
+
+// WhatsAppMessageLog is the full CRM automation audit record. The older
+// WhatsAppMessage shape above remains for the dashboard summary.
+type WhatsAppMessageLog struct {
+	ID               int64     `json:"id"`
+	AttioRecordID    string    `json:"attio_record_id"`
+	CustomerName     string    `json:"customer_name"`
+	Phone            string    `json:"phone"`
+	Direction        string    `json:"direction"`
+	Body             string    `json:"body"`
+	MediaURL         string    `json:"media_url"`
+	WorkflowKey      string    `json:"workflow_key"`
+	Segment          string    `json:"segment"`
+	Intent           string    `json:"intent"`
+	TwilioMessageSID string    `json:"twilio_message_sid"`
+	MessageID        string    `json:"message_id"`
+	Status           string    `json:"status"`
+	ErrorMessage     string    `json:"error_message"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+	DeliveredAt      time.Time `json:"delivered_at,omitempty"`
+	ReadAt           time.Time `json:"read_at,omitempty"`
 }
 
 // WhatsAppStats holds aggregate stats about WhatsApp message delivery.
@@ -96,6 +119,12 @@ type StateStore interface {
 	RecordWhatsAppMessage(phone, templateName, status, messageID string) error
 	GetWhatsAppStats() (WhatsAppStats, error)
 	GetRecentWhatsAppMessages(limit int) ([]WhatsAppMessage, error)
+	RecordWhatsAppMessageLog(msg WhatsAppMessageLog) (int64, error)
+	UpdateWhatsAppMessageStatus(messageSID, status, errorMessage string, deliveredAt, readAt *time.Time) error
+	FindWhatsAppMessageBySID(messageSID string) (*WhatsAppMessageLog, error)
+	LastOutboundWhatsAppSentAt(phone string, workflowKeys []string) (time.Time, error)
+	HasProcessedEvent(key string, within time.Duration) (bool, error)
+	MarkProcessedEvent(key string) error
 	GetCustomerStatusCounts() (map[string]int, error)
 	Close() error
 }
@@ -177,12 +206,30 @@ func migrate(db *sql.DB) error {
 			orders_fetched     INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE TABLE IF NOT EXISTS whatsapp_messages (
-			id            INTEGER PRIMARY KEY AUTOINCREMENT,
-			phone         TEXT NOT NULL,
-			template_name TEXT NOT NULL,
-			status        TEXT NOT NULL,
-			message_id    TEXT,
-			sent_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+			id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+			phone              TEXT NOT NULL,
+			template_name      TEXT NOT NULL,
+			status             TEXT NOT NULL,
+			message_id         TEXT,
+			sent_at            DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			attio_record_id    TEXT,
+			customer_name      TEXT,
+			direction          TEXT NOT NULL DEFAULT 'outbound',
+			body               TEXT,
+			media_url          TEXT,
+			workflow_key       TEXT,
+			segment            TEXT,
+			intent             TEXT,
+			twilio_message_sid TEXT,
+			error_message      TEXT,
+			created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			delivered_at       DATETIME,
+			read_at            DATETIME
+		)`,
+		`CREATE TABLE IF NOT EXISTS processed_events (
+			event_key    TEXT PRIMARY KEY,
+			processed_at DATETIME NOT NULL
 		)`,
 	}
 	for _, s := range stmts {
@@ -190,7 +237,64 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	return ensureSQLiteWhatsAppCRMColumns(db)
+}
+
+func ensureSQLiteWhatsAppCRMColumns(db *sql.DB) error {
+	columns, err := sqliteColumns(db, "whatsapp_messages")
+	if err != nil {
+		return err
+	}
+	additions := map[string]string{
+		"attio_record_id":    "TEXT",
+		"customer_name":      "TEXT",
+		"direction":          "TEXT NOT NULL DEFAULT 'outbound'",
+		"body":               "TEXT",
+		"media_url":          "TEXT",
+		"workflow_key":       "TEXT",
+		"segment":            "TEXT",
+		"intent":             "TEXT",
+		"twilio_message_sid": "TEXT",
+		"error_message":      "TEXT",
+		"created_at":         "DATETIME",
+		"updated_at":         "DATETIME",
+		"delivered_at":       "DATETIME",
+		"read_at":            "DATETIME",
+	}
+	for name, definition := range additions {
+		if columns[name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE whatsapp_messages ADD COLUMN ` + name + ` ` + definition); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`UPDATE whatsapp_messages SET created_at = COALESCE(created_at, sent_at, CURRENT_TIMESTAMP), updated_at = COALESCE(updated_at, sent_at, CURRENT_TIMESTAMP)`); err != nil {
+		return err
+	}
 	return nil
+}
+
+func sqliteColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var defaultValue sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+			return nil, err
+		}
+		columns[name] = true
+	}
+	return columns, rows.Err()
 }
 
 func (s *SQLiteStore) GetLastSyncTime() (time.Time, error) {
@@ -587,6 +691,175 @@ func (s *SQLiteStore) GetRecentWhatsAppMessages(limit int) ([]WhatsAppMessage, e
 	return msgs, rows.Err()
 }
 
+func (s *SQLiteStore) RecordWhatsAppMessageLog(msg WhatsAppMessageLog) (int64, error) {
+	now := time.Now().UTC()
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = now
+	}
+	if msg.UpdatedAt.IsZero() {
+		msg.UpdatedAt = msg.CreatedAt
+	}
+	if msg.Direction == "" {
+		msg.Direction = "outbound"
+	}
+	if msg.Status == "" {
+		msg.Status = "received"
+	}
+	templateName := msg.WorkflowKey
+	if templateName == "" {
+		templateName = msg.Intent
+	}
+	if templateName == "" {
+		templateName = "whatsapp_crm"
+	}
+	messageID := firstNonBlankState(msg.MessageID, msg.TwilioMessageSID)
+	res, err := s.db.Exec(
+		`INSERT INTO whatsapp_messages (
+			phone, template_name, status, message_id, sent_at,
+			attio_record_id, customer_name, direction, body, media_url,
+			workflow_key, segment, intent, twilio_message_sid, error_message,
+			created_at, updated_at, delivered_at, read_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.Phone,
+		templateName,
+		msg.Status,
+		nullString(messageID),
+		msg.CreatedAt.Format(time.RFC3339),
+		nullString(msg.AttioRecordID),
+		nullString(msg.CustomerName),
+		msg.Direction,
+		nullString(msg.Body),
+		nullString(msg.MediaURL),
+		nullString(msg.WorkflowKey),
+		nullString(msg.Segment),
+		nullString(msg.Intent),
+		nullString(msg.TwilioMessageSID),
+		nullString(msg.ErrorMessage),
+		msg.CreatedAt.Format(time.RFC3339),
+		msg.UpdatedAt.Format(time.RFC3339),
+		nullTimeString(msg.DeliveredAt),
+		nullTimeString(msg.ReadAt),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *SQLiteStore) UpdateWhatsAppMessageStatus(messageSID, status, errorMessage string, deliveredAt, readAt *time.Time) error {
+	if messageSID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`UPDATE whatsapp_messages
+		    SET status = COALESCE(NULLIF(?, ''), status),
+		        error_message = COALESCE(NULLIF(?, ''), error_message),
+		        delivered_at = COALESCE(?, delivered_at),
+		        read_at = COALESCE(?, read_at),
+		        updated_at = ?
+		  WHERE twilio_message_sid = ? OR message_id = ?`,
+		status,
+		errorMessage,
+		nullableTimeArg(deliveredAt),
+		nullableTimeArg(readAt),
+		time.Now().UTC().Format(time.RFC3339),
+		messageSID,
+		messageSID,
+	)
+	return err
+}
+
+func (s *SQLiteStore) FindWhatsAppMessageBySID(messageSID string) (*WhatsAppMessageLog, error) {
+	if messageSID == "" {
+		return nil, nil
+	}
+	row := s.db.QueryRow(
+		`SELECT id,
+		        COALESCE(attio_record_id, ''),
+		        COALESCE(customer_name, ''),
+		        phone,
+		        COALESCE(direction, ''),
+		        COALESCE(body, ''),
+		        COALESCE(media_url, ''),
+		        COALESCE(workflow_key, ''),
+		        COALESCE(segment, ''),
+		        COALESCE(intent, ''),
+		        COALESCE(twilio_message_sid, ''),
+		        COALESCE(message_id, ''),
+		        status,
+		        COALESCE(error_message, ''),
+		        COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', created_at), ''),
+		        COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at), ''),
+		        COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', delivered_at), ''),
+		        COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', read_at), '')
+		   FROM whatsapp_messages
+		  WHERE twilio_message_sid = ? OR message_id = ?
+		  ORDER BY id DESC
+		  LIMIT 1`,
+		messageSID,
+		messageSID,
+	)
+	msg, err := scanSQLiteWhatsAppMessageLog(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return msg, err
+}
+
+func (s *SQLiteStore) LastOutboundWhatsAppSentAt(phone string, workflowKeys []string) (time.Time, error) {
+	args := []interface{}{phone}
+	query := `SELECT COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', MAX(created_at)), '')
+	            FROM whatsapp_messages
+	           WHERE phone = ?
+	             AND direction = 'outbound'
+	             AND status NOT IN ('failed', 'skipped')`
+	if len(workflowKeys) > 0 {
+		placeholders := make([]string, 0, len(workflowKeys))
+		for _, key := range workflowKeys {
+			placeholders = append(placeholders, "?")
+			args = append(args, key)
+		}
+		query += ` AND workflow_key IN (` + strings.Join(placeholders, ",") + `)`
+	}
+	var value string
+	if err := s.db.QueryRow(query, args...).Scan(&value); err != nil {
+		return time.Time{}, err
+	}
+	if value == "" {
+		return time.Time{}, nil
+	}
+	return time.Parse(time.RFC3339, value)
+}
+
+func (s *SQLiteStore) HasProcessedEvent(key string, within time.Duration) (bool, error) {
+	if key == "" {
+		return false, nil
+	}
+	cutoff := time.Now().UTC().Add(-within).Format(time.RFC3339)
+	var count int
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM processed_events WHERE event_key = ? AND processed_at >= ?`,
+		key,
+		cutoff,
+	).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func (s *SQLiteStore) MarkProcessedEvent(key string) error {
+	if key == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO processed_events (event_key, processed_at) VALUES (?, ?)
+		 ON CONFLICT(event_key) DO UPDATE SET processed_at = excluded.processed_at`,
+		key,
+		time.Now().UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
 func (s *SQLiteStore) GetCustomerStatusCounts() (map[string]int, error) {
 	rows, err := s.db.Query(`SELECT status, COUNT(*) FROM customer_status GROUP BY status`)
 	if err != nil {
@@ -611,6 +884,87 @@ func (s *SQLiteStore) Close() error {
 
 func nullString(value string) sql.NullString {
 	return sql.NullString{String: value, Valid: value != ""}
+}
+
+func nullTimeString(value time.Time) sql.NullString {
+	if value.IsZero() {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: value.UTC().Format(time.RFC3339), Valid: true}
+}
+
+func nullTime(value time.Time) sql.NullTime {
+	if value.IsZero() {
+		return sql.NullTime{}
+	}
+	return sql.NullTime{Time: value.UTC(), Valid: true}
+}
+
+func nullableTimeArg(value *time.Time) interface{} {
+	if value == nil || value.IsZero() {
+		return nil
+	}
+	return value.UTC().Format(time.RFC3339)
+}
+
+func nullableTimePtr(value *time.Time) sql.NullTime {
+	if value == nil || value.IsZero() {
+		return sql.NullTime{}
+	}
+	return sql.NullTime{Time: value.UTC(), Valid: true}
+}
+
+type rowScanner interface {
+	Scan(dest ...interface{}) error
+}
+
+func scanSQLiteWhatsAppMessageLog(row rowScanner) (*WhatsAppMessageLog, error) {
+	var msg WhatsAppMessageLog
+	var createdAt, updatedAt, deliveredAt, readAt string
+	if err := row.Scan(
+		&msg.ID,
+		&msg.AttioRecordID,
+		&msg.CustomerName,
+		&msg.Phone,
+		&msg.Direction,
+		&msg.Body,
+		&msg.MediaURL,
+		&msg.WorkflowKey,
+		&msg.Segment,
+		&msg.Intent,
+		&msg.TwilioMessageSID,
+		&msg.MessageID,
+		&msg.Status,
+		&msg.ErrorMessage,
+		&createdAt,
+		&updatedAt,
+		&deliveredAt,
+		&readAt,
+	); err != nil {
+		return nil, err
+	}
+	msg.CreatedAt = parseStateTime(createdAt)
+	msg.UpdatedAt = parseStateTime(updatedAt)
+	msg.DeliveredAt = parseStateTime(deliveredAt)
+	msg.ReadAt = parseStateTime(readAt)
+	return &msg, nil
+}
+
+func parseStateTime(value string) time.Time {
+	if value == "" {
+		return time.Time{}
+	}
+	t, _ := time.Parse(time.RFC3339, value)
+	return t
+}
+
+func firstNonBlankState(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 func isSQLiteUniqueConstraint(err error) bool {
